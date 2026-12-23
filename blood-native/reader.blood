@@ -314,17 +314,22 @@ fn enqueue_audio(mut s: State, column: bibleapp.view.Column, lo: u64, hi: u64, m
     if lo > hi || hi >= chap.verses.len() { return }
     let parts: Vec<str> = []
     for i in lo..=hi { parts.push(bibleapp.corpus.clean_verse_text(chap.verses[i])) }
-    let verses: Vec<str> = if mode == bibleapp.view.Playback.Selection { [std.text.join(parts, " ")] } else { move parts }
-    prepare_audio(mut s, chap, column, lo, mode, move verses)
+    prepare_audio(mut s, chap, column, lo, mode, move parts)
 }
 
 fn selected_text(s: State) -> Option<str> {
     let .Some(sel) = s.model.text_selection else { return .None }
     let .Some(chap) = picked_chapter(s, sel.column) else { return .None }
-    let .Some(raw) = chap.verses.get_cloned(sel.verse) else { return .None }
-    let text = bibleapp.view.clean_verse_text(raw)
-    if !sel.ready || sel.start() >= sel.end() || sel.end() > text.len() { return .None }
-    let value = text[sel.start()..sel.end()].trim().clone()
+    if !sel.ready || !sel.nonempty() || sel.last_verse() >= chap.verses.len() { return .None }
+    let parts: Vec<str> = []
+    for i in sel.first_verse()..=sel.last_verse() {
+        let text = bibleapp.view.clean_verse_text(chap.verses[i])
+        let lo = if i == sel.first_verse() { sel.start() } else { 0u64 }
+        let hi = if i == sel.last_verse() { sel.end() } else { text.len() }
+        if lo > hi || !text.is_char_boundary(lo) || !text.is_char_boundary(hi) { return .None }
+        parts.push(text[lo..hi].clone())
+    }
+    let value = std.text.join(parts, "\n").trim()
     if value.is_empty() { .None } else { .Some(move value) }
 }
 
@@ -355,13 +360,13 @@ fn apply_text_hit(mut s: State, hit: bibleapp.view.TextHit, host: u64) needs { u
     field.layout(host, ui.FieldFont { size: bibleapp.view.clamped_font_size(s.model), face: bibleapp.view.SERIF_FACE }, 16384.0)
     let at = lo + field.hit(hit.x)
     if hit.phase == bibleapp.view.TextPhase.Down {
-        s.model.text_selection = .Some(bibleapp.view.TextSelection { column: hit.column, verse: hit.verse, anchor: at, caret: at })
+        s.model.text_selection = .Some(bibleapp.view.TextSelection { column: hit.column, verse: hit.verse, anchor: at, caret_verse: hit.verse, caret: at })
         s.model.sel_start = .None
         s.model.sel_end = .None
-    } else if s.model.text_selection is .Some(previous) && previous.column == hit.column && previous.verse == hit.verse {
+    } else if s.model.text_selection is .Some(previous) && previous.column == hit.column && !previous.ready {
         let ready = hit.phase == bibleapp.view.TextPhase.Up
-        if ready && previous.anchor == at { s.model.text_selection = .None }
-        else { s.model.text_selection = .Some(bibleapp.view.TextSelection { caret: at, ready, ..previous }) }
+        if ready && previous.verse == hit.verse && previous.anchor == at { s.model.text_selection = .None }
+        else { s.model.text_selection = .Some(bibleapp.view.TextSelection { caret_verse: hit.verse, caret: at, ready, ..previous }) }
     }
 }
 
@@ -442,21 +447,19 @@ fn update(mut s: State, move msg: bibleapp.view.Msg, mut cmds: ui.Cmds<bibleapp.
             if count > 0u64 { enqueue_audio(mut s, .Primary, 0u64, count - 1u64, .Chapter) }
         },
         .PlayVerse { column, verse } => enqueue_audio(mut s, column, verse, verse, .Verse),
-        .PlaySelectionRange { column, start, end } => enqueue_audio(mut s, column, start, end, .Selection),
         .TextPointer { target } => { s.pending_text_hit = .Some(target) },
         .CopyTextSelection => { s.copy_text = selected_text(s) },
         .PlayTextSelection => {
             if s.model.tts_available && s.model.text_selection is .Some(sel) {
                 if selected_text(s) is .Some(text) && picked_chapter(s, sel.column) is .Some(ch) {
-                    prepare_audio(mut s, ch, sel.column, sel.verse, .Selection, [move text])
+                    prepare_audio(mut s, ch, sel.column, sel.first_verse(), .Selection, [text.replace("\n", " ")])
+                    s.model.sel_secondary = sel.column == bibleapp.view.Column.Secondary
+                    s.model.sel_start = .Some(sel.first_verse())
+                    s.model.sel_end = .Some(sel.last_verse())
                 }
             }
         },
         .StopPlayback => { s.stop_audio = true; reset_audio(mut s) },
-        .CopyVerse { column, verse } => {
-            let c = picked_chapter(s, column) ?? bibleapp.view.Chapter {}
-            if c.verses.get_cloned(verse) is .Some(text) { s.copy_text = .Some(bibleapp.corpus.clean_verse_text(text)) }
-        },
         _ => {},
     }
     if !s.model.compare_open { s.model.compare_loading = false }

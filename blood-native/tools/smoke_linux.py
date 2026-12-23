@@ -100,8 +100,20 @@ def main():
             x('mousemove', 1320, 920)
             time.sleep(.75)
             init = shot(wid).crop((0, 0, 1280, 860))
-            check_text(init, ('bible app', 'genesis 1', 'in the beginning god created'),
-                       '01-default-reader', output)
+            idle_text = check_text(init, ('bible app', 'genesis 1', 'in the beginning god created'),
+                                   '01-default-reader', output)
+            assert not {'copy', 'select'} & set(idle_text.lower().split()), 'idle verses show Copy or Select chips'
+            rail = (295, 221, 327, 252)
+            x('mousemove', 610, 236)
+            wait(lambda: ImageChops.difference(init.crop(rail), shot(wid).crop(rail)).getbbox(),
+                 'hovering verse text did not reveal its Compare button')
+            shot(wid).save(output / '01b-hover.png')
+            x('mousemove', 1100, 165)
+            time.sleep(.25)
+            shot(wid).save(output / '01b-unhover.png')
+            wait(lambda: not ImageChops.difference(init.crop(rail), shot(wid).crop(rail)).getbbox(),
+                 'Compare button remained visible after leaving the verse')
+            print('PASS 01b-hover-only-verse-actions', flush=True)
             assert legacy.read_bytes() == sentinel
             assert not own.exists(), 'import must not write on startup'
 
@@ -110,13 +122,6 @@ def main():
             check_text(shot(wid), ('genesis 2', 'thus the heavens'), '02-next-chapter', output)
             press('Left')
             wait(lambda: saved(chapterIndex=0), 'Left did not persist Genesis 1')
-
-            first_verse = json.loads((data / 'KJV.json').read_text())['books'][0]['chapters'][0][0].strip()
-            click(389, 263)
-            clipboard = subprocess.run(['xclip', '-o', '-selection', 'clipboard'],
-                                       capture_output=True, text=True, timeout=3, check=True).stdout
-            assert clipboard == first_verse, 'clipboard contents differ from Genesis 1:1'
-            print('PASS 03-native-clipboard', flush=True)
 
             x('mousemove', 422, 236, 'mousedown', 1)
             time.sleep(.15)
@@ -131,6 +136,19 @@ def main():
             assert selected == 'beginning God created the', f'partial selection was {selected!r}'
             print('PASS 03b-character-precise-drag-and-copy', flush=True)
             press('Escape')
+
+            for start, end in (((422, 236), (486, 289)), ((486, 289), (422, 236))):
+                x('mousemove', *start, 'mousedown', 1)
+                time.sleep(.15)
+                x('mousemove', *end)
+                time.sleep(.15)
+                x('mouseup', 1)
+                press('ctrl+c')
+                selected = subprocess.run(['xclip', '-o', '-selection', 'clipboard'],
+                                          capture_output=True, text=True, timeout=3, check=True).stdout
+                assert selected == 'beginning God created the heaven and the earth.\nAnd the earth', selected
+                press('Escape')
+            print('PASS 03c-forward-and-reverse-multi-verse-selection', flush=True)
 
             click(311, 231)
             time.sleep(.9)

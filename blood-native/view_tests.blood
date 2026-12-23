@@ -214,23 +214,6 @@ priv fn test_on(mut s: TestApp, move msg: bibleapp.view.Msg, move cmds: ui.Cmds<
                 s.model.playing_verse = Option.Some(verse)
             }
         }
-        bibleapp.view.Msg.PlaySelectionRange { column, start, end } => {
-            s.model.speaking = true
-            s.model.playback = bibleapp.view.Playback.Selection
-            s.model.sel_start = Option.Some(start)
-            s.model.sel_end = Option.Some(end)
-            s.model.sel_secondary = column == bibleapp.view.Column.Secondary
-            if column == bibleapp.view.Column.Secondary {
-                s.model.playing_secondary_verse = Option.Some(start)
-            } else {
-                s.model.playing_verse = Option.Some(start)
-            }
-        }
-        bibleapp.view.Msg.CopyVerse { column, verse } => {
-            let secondary = column == bibleapp.view.Column.Secondary
-            let _ = secondary
-            s.model.status = "Copy requested for verse ${verse + 1u64}"
-        }
         _ => {}
     }
     s.model = bibleapp.view.apply_ui(s.model.clone(), msg)
@@ -281,18 +264,14 @@ test "apply_ui clamps settings and folds panels, selection, compare, and escape"
     assert m.mode == bibleapp.view.ViewMode.Chapters
     assert m.secondary_book_index == 0u64
     assert m.secondary_chapter_index == 1u64
-    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 2u64 })
-    assert m.sel_start == Option.Some(2u64) && m.sel_end == Option.Some(2u64)
-    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 5u64 })
-    assert m.sel_start == Option.Some(2u64) && m.sel_end == Option.Some(5u64)
-    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 2u64 })
-    assert m.sel_start == Option.Some(2u64) && m.sel_end == Option.Some(2u64)
-    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 2u64 })
-    assert m.sel_start == Option.None && m.sel_end == Option.None
-    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 4u64 })
-    assert m.sel_start == Option.Some(4u64) && m.sel_end == Option.Some(4u64)
+    let sel = bibleapp.view.TextSelection { column: bibleapp.view.Column.Primary, verse: 4u64, anchor: 2u64, caret_verse: 2u64, caret: 9u64, ready: true }
+    assert sel.nonempty() && sel.first_verse() == 2u64 && sel.last_verse() == 4u64
+    assert sel.start() == 9u64 && sel.end() == 2u64
+    m.text_selection = .Some(sel)
+    m.sel_start = .Some(sel.first_verse())
+    m.sel_end = .Some(sel.last_verse())
     m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ClearSelection)
-    assert m.sel_start == Option.None && m.sel_end == Option.None
+    assert m.text_selection == .None && m.sel_start == .None && m.sel_end == .None
     m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleCompareAbbr { abbr: "WEB" })
     match m.compare_selected {
         Option.Some(sel) => { assert sel.len() == 2u64 && !sel.contains("WEB") }
@@ -401,6 +380,9 @@ test "verse play and compare buttons emit domain actions and escape closes compa
     let app = TestApp { model: fixture_model() }
     let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
     let page = ui.key("root").child("main").child("reading").child("read_scroll").child("read_center").child("page")
+    let .Some(verse) = w.rect_of(page.child("pv1").child("vcol").child("text")) else { assert false; return }
+    w.input_with(mut app, ui.Input.Move { x: verse.x + 10.0, y: verse.y + 5.0 }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
     click_id(mut w, mut app, mut sh, page.child("pv1").child("rail").child("play"))
     assert app.model.playing_verse == Option.Some(1u64)
     assert app.model.speaking

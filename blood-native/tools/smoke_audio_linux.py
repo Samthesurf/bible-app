@@ -15,7 +15,34 @@ import wave
 import psutil
 
 from bench_linux import clean_env, shot, stop_group, timed_frame
-from smoke_linux import check_text, click, wait, x
+from smoke_linux import check_text, click, press, wait, x
+
+
+def drag(start, end):
+    x('mousemove', *start, 'mousedown', 1)
+    time.sleep(.15)
+    x('mousemove', *end)
+    time.sleep(.15)
+    x('mouseup', 1)
+    time.sleep(.25)
+
+
+def play_selection(wid, output, label):
+    from csv import DictReader
+    from io import StringIO
+
+    crop = (365, 249, 475, 420)
+    path = output / f'{label}.png'
+    shot(wid).crop(crop).resize((440, 684)).save(path)
+    tsv = subprocess.run(['tesseract', str(path), 'stdout', '--psm', '11', 'tsv'],
+                         capture_output=True, text=True, check=True, timeout=8).stdout
+    words = list(DictReader(StringIO(tsv), delimiter='\t'))
+    for a, b in zip(words, words[1:]):
+        if a['text'].lower() == 'play' and b['text'].lower() == 'text':
+            click(crop[0] + (int(a['left']) + int(a['width']) // 2) // 4,
+                  crop[1] + (int(a['top']) + int(a['height']) // 2) // 4)
+            return
+    raise AssertionError(f'{label}: no contextual Play text control')
 
 
 def main():
@@ -72,6 +99,8 @@ def main():
             before = shot(wid)
             check_text(before, ('play chapter',), 'audio-ready', output, crop=(975, 65, 1207, 114), psm=6)
             verses = [s.strip() for s in json.loads((bibles / 'KJV.json').read_text())['books'][0]['chapters'][0]]
+            x('mousemove', 610, 236)
+            time.sleep(.25)
             click(310, 231)
             wait(lambda: with_text(verses[:1]), 'Verse play did not create the expected job')
             wait(lambda: progress().get('status') == 'done', 'Local verse synthesis / mpv did not finish', timeout=35)
@@ -98,24 +127,19 @@ def main():
             print('PASS chapter assembly, playing state and scoped Stop', flush=True)
             time.sleep(.3)
 
-            # Whole-verse range mode has one request, not one per verse.
-            click(454, 261)
-            click(530, 261)
-            wait(lambda: with_text(verses[:1]), 'Play range control did not create the expected job')
-            wait(lambda: progress().get('status') == 'done', 'Range audio did not finish', timeout=35)
-            print('PASS whole-verse selection playback', flush=True)
-            time.sleep(.3)
-
-            x('mousemove', 422, 236, 'mousedown', 1)
-            time.sleep(.15)
-            x('mousemove', 652, 236)
-            time.sleep(.15)
-            x('mouseup', 1)
-            time.sleep(.25)
-            click(483, 269)
+            drag((422, 236), (652, 236))
+            play_selection(wid, output, 'audio-partial-selection')
             wait(lambda: with_text(['beginning God created the']), 'Partial TTS job differs from dragged text')
             wait(lambda: progress().get('status') == 'done', 'Partial selection did not complete local playback', timeout=35)
             print('PASS exact partial-verse speech', flush=True)
+            press('Escape')
+
+            drag((422, 236), (486, 315))
+            play_selection(wid, output, 'audio-multi-verse-selection')
+            wait(lambda: with_text(['beginning God created the heaven and the earth. And the earth']),
+                 'Multi-verse TTS job differs from dragged text')
+            wait(lambda: progress().get('status') == 'done', 'Multi-verse selection audio did not finish', timeout=35)
+            print('PASS exact multi-verse speech', flush=True)
         finally:
             children = psutil.Process(proc.pid).children(recursive=True) if proc.poll() is None else []
             stop_group(proc)
