@@ -690,6 +690,40 @@ priv fn pill(mut v: ui.View<Msg>, key: str, label: str, active: bool, pal: Palet
     v.button_box(key, label, .Hug, .Fixed { pt: 34.0 }, st, move msg)
 }
 
+priv fn picker_font() -> ui.Font { ui.Font.aligned(14.5, ui.FACE_SEMIBOLD, ui.TextAlign.Left) }
+
+priv fn picker_width(mut v: ui.View<Msg>, label: str) -> f32 {
+    v.measure_text(label, picker_font()) + 50.0
+}
+
+priv fn picker_pill(mut v: ui.View<Msg>, key: str, label: str, active: bool, pal: Palette, theme: Theme, icons: [ui.ImageId], move msg: Msg) {
+    let width = picker_width(mut v, label)
+    let st = v.style(ui.Style {
+        bg: .Some(if active { pal.accent_soft } else { pal.surface })
+        hover_bg: .Some(pal.hover)
+        pressed_bg: .Some(pal.accent_soft)
+        border_w: 1.0
+        border: .Some(if active { pal.accent } else { pal.border })
+        radius: 999.0
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets { left: 14.0, top: 6.0, right: 30.0, bottom: 6.0 }
+        color: .Some(if active { pal.accent } else { pal.text })
+        font: picker_font()
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 34.0 } }) { mut v =>
+        v.button_box("trigger", label, .Fill, .Fill, st, move msg)
+        let theme_index = match theme { .Light => 0u64, .Sepia => 1u64, .Dark => 2u64 }
+        if theme_index + 12u64 < icons.len {
+            let icon = icons[theme_index + 12u64]
+            v.col("indicator", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets {
+                left: width - 30.0, top: 9.0, right: 14.0, bottom: 9.0
+            } }) { mut v =>
+                v.image_styled("chevron", ui.Size { w: 16.0, h: 16.0 }, icon, ui.StyleId.none())
+            }
+        }
+    }
+}
+
 priv fn chip(mut v: ui.View<Msg>, key: str, label: str, selected: bool, pal: Palette, move msg: Msg) {
     let bg = if selected { pal.accent } else { pal.surface }
     let fg = if selected { pal.on_accent } else { pal.muted }
@@ -849,8 +883,8 @@ priv fn draw_toolbar(mut v: ui.View<Msg>, m: Model, pal: Palette, very_narrow: b
     let bar_h: ui.Sizing = if very_narrow { ui.Sizing.Hug } else { ui.Sizing.Fixed { pt: 52.0 } }
     v.col("toolbar", ui.Box { w: .Fill, h: bar_h, style: bar_bg, justify: .Center, pad: ui.Insets.xy(pad_x, 8.0), gap: 8.0 }) { mut v =>
         v.row("toolbar_r1", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-            pill(mut v, "book_btn", "${book_label} ▾", m.open_panel == Panel.BookChapter, pal, Msg.TogglePanel { panel: Panel.BookChapter })
-            pill(mut v, "version_btn", "${m.translation_abbr} ▾", m.open_panel == Panel.Version, pal, Msg.TogglePanel { panel: Panel.Version })
+            picker_pill(mut v, "book_btn", book_label, m.open_panel == Panel.BookChapter, pal, m.theme, m.nav_icons, Msg.TogglePanel { panel: Panel.BookChapter })
+            picker_pill(mut v, "version_btn", m.translation_abbr, m.open_panel == Panel.Version, pal, m.theme, m.nav_icons, Msg.TogglePanel { panel: Panel.Version })
             if !very_narrow {
                 chip(mut v, "mode_single", "Single", m.mode == ViewMode.Single, pal, Msg.ModeChanged { mode: ViewMode.Single })
                 chip(mut v, "mode_trans", "Translations", m.mode == ViewMode.Translations, pal, Msg.ModeChanged { mode: ViewMode.Translations })
@@ -1496,16 +1530,18 @@ priv fn draw_verse_row(mut v: ui.View<Msg>, pal: Palette, prefix: str, column: C
 
 // Rasterize the original 24-unit SVG path at 2x display density. Measuring
 // distance to its two segments preserves the round join and end caps.
-priv fn chevron_rgba(left: bool, ink: ui.Color) -> std.bytes.Bytes {
+priv fn chevron_rgba(left: bool, down: bool, ink: ui.Color) -> std.bytes.Bytes {
     let pixels = std.bytes.Bytes.with_capacity(44u64 * 44u64 * 4u64)
     let r = ui.linear_to_srgb_u8(ink.r)
     let g = ui.linear_to_srgb_u8(ink.g)
     let b = ui.linear_to_srgb_u8(ink.b)
     let units_per_pixel = 24.0 / 44.0
     for y in 0u64..44u64 {
-        let py = ((y.to_f32() + 0.5) * units_per_pixel - 12.0).abs()
+        let sy = (y.to_f32() + 0.5) * units_per_pixel
         for x in 0u64..44u64 {
-            let px = (if left { x.to_f32() + 0.5 } else { 43.5 - x.to_f32() }) * units_per_pixel - 9.0
+            let sx = (x.to_f32() + 0.5) * units_per_pixel
+            let py = ((if down { sx } else { sy }) - 12.0).abs()
+            let px = if down { 15.0 - sy } else { (if left { sx } else { 24.0 - sx }) - 9.0 }
             let t = clamp_f((px + py) * 0.5, 0.0, 6.0)
             let dx = px - t
             let dy = py - t
@@ -1526,10 +1562,14 @@ pub fn upload_nav_icons(mut window: ui.Window) -> Vec<ui.ImageId> needs { ui.Win
         let pal = palette(theme)
         for ink in [pal.muted, rgb(255u8, 255u8, 255u8)] {
             for left in [true, false] {
-                let pixels = chevron_rgba(left, ink)
+                let pixels = chevron_rgba(left, false, ink)
                 icons.push(window.upload_image(pixels.view_of(), 44u64, 44u64))
             }
         }
+    }
+    for theme in [Theme.Light, Theme.Sepia, Theme.Dark] {
+        let pixels = chevron_rgba(false, true, palette(theme).muted)
+        icons.push(window.upload_image(pixels.view_of(), 44u64, 44u64))
     }
     icons
 }
@@ -2007,7 +2047,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
     let vh = if vp.h > 0.0 { vp.h } else { 760.0 }
     let narrow = vw < 900.0
     let very_narrow = vw < 640.0
-    let book_btn_w = v.measure_text("${book_button_label(m)} ▾", ui.Font.aligned(14.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)) + 30.0
+    let book_btn_w = picker_width(mut v, book_button_label(m))
     let root_st = v.style(ui.Style { bg: .Some(pal.bg), color: .Some(pal.text) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("main", ui.Box.fill()) { mut v =>

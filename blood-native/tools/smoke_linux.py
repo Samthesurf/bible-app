@@ -172,7 +172,17 @@ def main():
             wait(lambda: saved(chapterIndex=0), 'edge Previous did not navigate')
             print('PASS 01c-centered-edge-chevron-hover-and-navigation', flush=True)
 
-            click(80, 94)
+            for center in (131, 219):
+                icon = init.crop((center - 6, 85, center + 7, 99)).convert('L')
+                ink = {(x, y) for x in range(icon.width) for y in range(icon.height)
+                       if icon.getpixel((x, y)) < 210}
+                assert 6 <= len(ink) <= 30, f'expected a thin chevron, got {ink}'
+                assert min(y for x, y in ink if abs(x - 6) < 2) > min(y for _, y in ink), ink
+                assert min(y for x, y in ink if x < 3) == min(y for x, y in ink if x >= 9), ink
+            click(219, 92)
+            check_text(shot(wid), ('search translations',), '01c-version-chevron-opens-picker', output)
+            press('Escape')
+            click(131, 92)
             picker_area = (47, 138, 200, 453)
             check_text(shot(wid), ('genesis', 'exodus'), '01d-picker-before-wheel', output, crop=picker_area)
             x('mousemove', 130, 270, 'click', 5)
