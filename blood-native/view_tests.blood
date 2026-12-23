@@ -339,7 +339,7 @@ test "arrow keys navigate chapters and book picker navigates on click" {
     click_id(mut w, mut app, mut sh, book_btn)
     let panel = ui.key("root").child("book_panel_layer").child("frame").child("prow").child("panel")
     assert has_node(w, panel)
-    let chip = panel.child("book_panel_row").child("chapters_col").child("ch_row0").child("ch1")
+    let chip = panel.child("book_panel_row").child("chapters_col").child("chapter_grid").child("ch_row0").child("ch1")
     assert has_node(w, chip)
     click_id(mut w, mut app, mut sh, chip)
     assert app.model.book_index == 0u64 && app.model.chapter_index == 1u64

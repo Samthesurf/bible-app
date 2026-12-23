@@ -146,6 +146,8 @@ pub struct Model {
     pub open_panel: Panel = Panel.None
     pub picker_book: u64 = 0u64
     pub secondary_picker_book: u64 = 0u64
+    pub picker_book_scroll: f32 = 0.0
+    pub picker_chapter_scroll: f32 = 0.0
     pub active_tab: str = "bible"
     pub loading: bool = false
     pub error: str = ""
@@ -191,6 +193,7 @@ pub enum Msg {
     ModeChanged { mode: ViewMode }
     PickerBookHighlighted { book: u64 }
     SecondaryPickerBookHighlighted { book: u64 }
+    ScrollChapterPicker { chapters: bool, offset: f32 }
     SetTheme { theme: Theme }
     SetFontSize { value: f32 }
     SetLineHeight { value: f32 }
@@ -490,6 +493,11 @@ pub fn apply_ui(move m: Model, msg: Msg) -> Model {
                 m.open_panel = Panel.None
             } else {
                 m.open_panel = panel
+                if panel == Panel.BookChapter || panel == Panel.SecondaryChapter {
+                    let book = if panel == Panel.BookChapter { m.book_index } else { m.secondary_book_index }
+                    m.picker_book_scroll = std.num.max(book.to_f32() - 2.0, 0.0) * 36.0
+                    m.picker_chapter_scroll = 0.0
+                }
                 if panel == Panel.BookChapter {
                     if m.picker_book >= m.books.len() { m.picker_book = m.book_index }
                     if m.books.is_empty() { m.picker_book = 0u64 }
@@ -528,8 +536,18 @@ pub fn apply_ui(move m: Model, msg: Msg) -> Model {
                 }
             }
         }
-        Msg.PickerBookHighlighted { book } => { m.picker_book = book }
-        Msg.SecondaryPickerBookHighlighted { book } => { m.secondary_picker_book = book }
+        Msg.PickerBookHighlighted { book } => {
+            if m.picker_book != book { m.picker_chapter_scroll = 0.0 }
+            m.picker_book = book
+        }
+        Msg.SecondaryPickerBookHighlighted { book } => {
+            if m.secondary_picker_book != book { m.picker_chapter_scroll = 0.0 }
+            m.secondary_picker_book = book
+        }
+        Msg.ScrollChapterPicker { chapters, offset } => {
+            if chapters { m.picker_chapter_scroll = offset }
+            else { m.picker_book_scroll = offset }
+        }
         Msg.VersionFilterChanged { filter } => { m.version_filter = filter.clone() }
         Msg.CompareFilterChanged { filter } => { m.compare_filter = filter.clone() }
         Msg.SearchChanged { query } => {
@@ -930,71 +948,104 @@ priv fn list_row_btn(mut v: ui.View<Msg>, key: str, label: str, selected: bool, 
     v.button_box(key, label, .Fill, .Fixed { pt: 34.0 }, st, move msg)
 }
 
-priv fn chapter_chips(mut v: ui.View<Msg>, m: Model, pal: Palette, book: u64, current_book: u64, current_chapter: u64, secondary: bool) {
+// X11 reports 24 points per wheel notch. Move roughly two rows per notch,
+// but preserve point-precise trackpad input. Only picker lists use this scale.
+priv fn picker_wheel(move ev: ui.InputEvent, offset: f32, extent: f32, height: f32, chapters: bool) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Wheel { dy, precise, .. } => {
+            if !std.f32.is_finite(dy) || dy == 0.0 { return .Pass }
+            let next = clamp_f(offset + dy * (if precise { 1.0 } else { 3.0 }), 0.0, std.num.max(0.0, extent - height))
+            if next == offset { .Take } else { .Send(Msg.ScrollChapterPicker { chapters, offset: next }) }
+        }
+        _ => .Pass,
+    }
+}
+
+priv fn picker_window(count: u64, stride: f32, height: f32, offset: f32) -> ui.ListAt {
+    let first = (offset / stride).to_u64()
+    let end = std.num.min(count, first + (height / stride).to_u64() + 2u64)
+    ui.ListAt { first, end, anchor: first, top: first.to_f32() * stride - offset, count, sticky: .None }
+}
+
+priv fn chapter_chips(mut v: ui.View<Msg>, m: Model, pal: Palette, book: u64, current_book: u64, current_chapter: u64, secondary: bool, max_h: f32, available_w: f32) {
     let count: u64 = 0u64
     if book < m.books.len() {
         let .Some(b) = m.books.get_view(book) else { return }
         count = b.chapter_count
     }
-    let r: u64 = 0u64
-    while r < count {
-        let row_key = if secondary { "sec_ch_row$r" } else { "ch_row$r" }
-        v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
-            let c: u64 = r
-            while c < count && c < r + 8u64 {
-                let is_current = book == current_book && c == current_chapter
-                let bg = if is_current { pal.accent } else { pal.surface }
-                let fg = if is_current { pal.on_accent } else { pal.text }
-                let st = v.style(ui.Style {
-                    bg: .Some(bg)
-                    hover_bg: .Some(pal.accent_soft)
-                    pressed_bg: .Some(pal.accent)
-                    hover_color: .Some(pal.accent)
-                    border_w: 1.0
-                    border: .Some(if is_current { pal.accent } else { pal.border })
-                    radius: 6.0
-                    color: .Some(fg)
-                    font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
-                })
-                let msg = if secondary { Msg.SecondaryNavigate { book, chapter: c } } else { Msg.Navigate { book, chapter: c } }
-                let chip_key = if secondary { "sec_ch$c" } else { "ch$c" }
-                v.button_box(chip_key, "${c + 1u64}", .Fixed { pt: 33.0 }, .Fixed { pt: 34.0 }, st, msg)
-                c += 1u64
+    let cols = std.num.min(8u64, std.num.max(1u64, ((available_w + 5.0) / 38.0).to_u64()))
+    let row_count = (count + cols - 1u64) / cols
+    let extent = row_count.to_f32() * 39.0
+    let height = std.num.min(extent, max_h)
+    let offset = clamp_f(m.picker_chapter_scroll, 0.0, std.num.max(0.0, extent - height))
+    let at = picker_window(row_count, 39.0, height, offset)
+    v.list("chapter_grid", ui.Box { w: .Fill, h: .Fixed { pt: height } }, at) { mut v =>
+        for row in at.first..at.end {
+            let r = row * cols
+            let row_key = if secondary { "sec_ch_row$r" } else { "ch_row$r" }
+            v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 39.0 }, gap: 5.0, align: .Start }) { mut v =>
+                let c: u64 = r
+                while c < count && c < r + cols {
+                    let is_current = book == current_book && c == current_chapter
+                    let bg = if is_current { pal.accent } else { pal.surface }
+                    let fg = if is_current { pal.on_accent } else { pal.text }
+                    let st = v.style(ui.Style {
+                        bg: .Some(bg)
+                        hover_bg: .Some(pal.accent_soft)
+                        pressed_bg: .Some(pal.accent)
+                        hover_color: .Some(pal.accent)
+                        border_w: 1.0
+                        border: .Some(if is_current { pal.accent } else { pal.border })
+                        radius: 6.0
+                        pad: ui.Insets.xy(3.0, 2.0)
+                        color: .Some(fg)
+                        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+                    })
+                    let msg = if secondary { Msg.SecondaryNavigate { book, chapter: c } } else { Msg.Navigate { book, chapter: c } }
+                    let chip_key = if secondary { "sec_ch$c" } else { "ch$c" }
+                    v.button_box(chip_key, "${c + 1u64}", .Fixed { pt: 33.0 }, .Fixed { pt: 34.0 }, st, msg)
+                    c += 1u64
+                }
             }
-        }
-        r += 8u64
     }
+    }
+    v.on_input { move ev => picker_wheel(move ev, offset, extent, height, true) }
 }
 
 priv fn book_list_col(mut v: ui.View<Msg>, m: Model, pal: Palette, selected: u64, secondary: bool, height: f32) {
     let list_key = if secondary { "sec_book_scroll" } else { "book_scroll" }
-    v.scroll(list_key, ui.Box { w: .Fixed { pt: 184.0 }, h: .Fixed { pt: height } }) { mut v =>
-        v.col("book_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            for i in 0..m.books.len() {
-                let .Some(b) = m.books.get_view(i) else { continue }
-                let msg = if secondary { Msg.SecondaryPickerBookHighlighted { book: i } } else { Msg.PickerBookHighlighted { book: i } }
-                let row_key = if secondary { "sec_book$i" } else { "book$i" }
+    let extent = m.books.len().to_f32() * 36.0
+    let offset = clamp_f(m.picker_book_scroll, 0.0, std.num.max(0.0, extent - height))
+    let at = picker_window(m.books.len(), 36.0, height, offset)
+    v.list(list_key, ui.Box { w: .Fixed { pt: 184.0 }, h: .Fixed { pt: height } }, at) { mut v =>
+        for i in at.first..at.end {
+            let .Some(b) = m.books.get_view(i) else { continue }
+            let msg = if secondary { Msg.SecondaryPickerBookHighlighted { book: i } } else { Msg.PickerBookHighlighted { book: i } }
+            let row_key = if secondary { "sec_book$i" } else { "book$i" }
+            v.col("row$i", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 } }) { mut v =>
                 list_row_btn(mut v, row_key, b.name.clone(), i == selected, pal, msg)
             }
         }
     }
+    v.on_input { move ev => picker_wheel(move ev, offset, extent, height, false) }
 }
 
-priv fn draw_book_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+priv fn draw_book_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32, vh: f32) {
+    let picker_h = clamp_f(vh - 196.0, 115.0, 320.0)
     let pw = vw - 32.0
     if pw > 520.0 { pw = 520.0 }
     if pw < 260.0 { pw = 260.0 }
     panel_overlay(mut v, "book_panel_layer", 124.0, 24.0, pw, pal, false) { mut v =>
         if pw >= 480.0 {
             v.row("book_panel_row", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
-                book_list_col(mut v, m, pal, m.picker_book, false, 320.0)
+                book_list_col(mut v, m, pal, m.picker_book, false, picker_h)
                 divider_v(mut v, "book_div", pal)
                 v.col("chapters_col", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 2.0, bottom: 2.0 } }) { mut v =>
                     txt_box(mut v, "chapters_title", book_name_at(m, m.picker_book), .Fill, .Hug, ui.Style {
                         color: .Some(pal.text)
                         font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
                     })
-                    chapter_chips(mut v, m, pal, m.picker_book, m.book_index, m.chapter_index, false)
+                    chapter_chips(mut v, m, pal, m.picker_book, m.book_index, m.chapter_index, false, picker_h - 30.0, pw - 225.0)
                 }
             }
         } else {
@@ -1004,7 +1055,7 @@ priv fn draw_book_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
                     color: .Some(pal.text)
                     font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
                 })
-                chapter_chips(mut v, m, pal, m.picker_book, m.book_index, m.chapter_index, false)
+                chapter_chips(mut v, m, pal, m.picker_book, m.book_index, m.chapter_index, false, clamp_f(vh - 365.0, 65.0, 260.0), pw - 24.0)
             }
         }
     }
@@ -1535,7 +1586,7 @@ priv fn secondary_label(m: Model) -> str {
     if name.is_empty() { "${m.secondary_chapter_index + 1u64}" } else { "${name} ${m.secondary_chapter_index + 1u64}" }
 }
 
-priv fn draw_secondary_panel(mut v: ui.View<Msg>, m: Model, pal: Palette) {
+priv fn draw_secondary_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, column_w: f32) {
     let st = v.style(ui.Style {
         bg: .Some(pal.surface)
         border_w: 1.0
@@ -1561,14 +1612,14 @@ priv fn draw_secondary_panel(mut v: ui.View<Msg>, m: Model, pal: Palette) {
                         color: .Some(pal.text)
                         font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
                     })
-                    chapter_chips(mut v, m, pal, m.secondary_picker_book, m.secondary_book_index, m.secondary_chapter_index, true)
+                    chapter_chips(mut v, m, pal, m.secondary_picker_book, m.secondary_book_index, m.secondary_chapter_index, true, 176.0, std.num.max(38.0, column_w - 214.0))
                 }
             }
         }
     }
 }
 
-priv fn draw_parallel_header(mut v: ui.View<Msg>, m: Model, pal: Palette, secondary: bool) {
+priv fn draw_parallel_header(mut v: ui.View<Msg>, m: Model, pal: Palette, secondary: bool, column_w: f32) {
     let col_key = if secondary { "sec_head" } else { "prim_head" }
     let head_bg = v.style(ui.Style { bg: .Some(pal.bg) })
     v.col(col_key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -1618,7 +1669,7 @@ priv fn draw_parallel_header(mut v: ui.View<Msg>, m: Model, pal: Palette, second
         }
         divider_h(mut v, "col_div", pal)
         if secondary && (m.open_panel == Panel.SecondaryVersions || m.open_panel == Panel.SecondaryChapter) {
-            draw_secondary_panel(mut v, m, pal)
+            draw_secondary_panel(mut v, m, pal, column_w)
         }
     }
 }
@@ -1679,6 +1730,7 @@ priv fn nav_arrow_small(mut v: ui.View<Msg>, key: str, label: str, enabled: bool
 
 priv fn draw_reading(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
     let stacked = vw < 900.0 && m.mode != ViewMode.Single
+    let parallel_w = if stacked { vw - 100.0 } else { (vw - 101.0) * 0.5 }
     let flow = if m.scroll_generation == 0u64 { "parallel_flow" } else { "parallel_flow${m.scroll_generation}" }
     v.row("reading", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         v.spacer("prev_gutter", .Fixed { pt: 40.0 }, .Fixed { pt: 1.0 })
@@ -1688,12 +1740,12 @@ priv fn draw_reading(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
             v.scroll(flow, ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("stacked_cols", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                     v.col("prim_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        draw_parallel_header(mut v, m, pal, false)
+                        draw_parallel_header(mut v, m, pal, false, parallel_w)
                         draw_parallel_body(mut v, m, pal, false, vw)
                     }
                     divider_h(mut v, "par_div", pal)
                     v.col("sec_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        draw_parallel_header(mut v, m, pal, true)
+                        draw_parallel_header(mut v, m, pal, true, parallel_w)
                         draw_parallel_body(mut v, m, pal, true, vw)
                     }
                 }
@@ -1701,9 +1753,9 @@ priv fn draw_reading(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
         } else {
             v.col("wide_parallel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.row("parallel_headers", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
-                    draw_parallel_header(mut v, m, pal, false)
+                    draw_parallel_header(mut v, m, pal, false, parallel_w)
                     divider_v(mut v, "par_div", pal)
-                    draw_parallel_header(mut v, m, pal, true)
+                    draw_parallel_header(mut v, m, pal, true, parallel_w)
                 }
                 // One native scroll viewport gives both chapters the same offset.
                 v.scroll(flow, ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -1951,7 +2003,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             draw_search_panel(mut v, m, pal, vw)
         }
         if m.open_panel == Panel.BookChapter {
-            draw_book_panel(mut v, m, pal, vw)
+            draw_book_panel(mut v, m, pal, vw, vh)
         } else if m.open_panel == Panel.Version {
             draw_version_panel(mut v, m, pal, vw, book_btn_w)
         } else if m.open_panel == Panel.Settings {

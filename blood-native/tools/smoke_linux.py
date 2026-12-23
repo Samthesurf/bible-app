@@ -5,6 +5,8 @@ Run with a Python environment providing Pillow and psutil. Requires tesseract,
 xdotool and xclip. Does not use credentials or modify an existing profile.
 """
 import argparse
+from csv import DictReader
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -37,6 +39,16 @@ def check_text(image, words, label, output, crop=None, psm=11):
         raise AssertionError(f'{label}: expected {words!r}; OCR saw {text!r}')
     print('PASS', label, flush=True)
     return text
+
+
+def locate_word(path, spellings):
+    words = subprocess.run(['tesseract', str(path), 'stdout', '--psm', '11', 'tsv'],
+                           capture_output=True, text=True, check=True, timeout=8).stdout
+    word = next((item for item in DictReader(StringIO(words), delimiter='\t')
+                 if item['text'].lower() in spellings), None)
+    assert word, f'could not locate {spellings} in {path.name}'
+    return (int(word['left']) + int(word['width']) // 2,
+            int(word['top']) + int(word['height']) // 2)
 
 
 def check_edge_chevron(image, center_x, center_y, previous):
@@ -147,6 +159,35 @@ def main():
             wait(lambda: saved(chapterIndex=0), 'edge Previous did not navigate')
             print('PASS 01c-centered-edge-chevron-hover-and-navigation', flush=True)
 
+            click(80, 94)
+            picker_area = (47, 138, 200, 453)
+            check_text(shot(wid), ('genesis', 'exodus'), '01d-picker-before-wheel', output, crop=picker_area)
+            x('mousemove', 130, 270, 'click', 5)
+            time.sleep(.25)
+            after_wheel = check_text(shot(wid), ('leviticus', 'numbers'), '01e-picker-after-wheel', output, crop=picker_area)
+            assert 'exodus' not in after_wheel.lower(), 'one wheel notch traveled less than two book rows'
+            x('click', '--repeat', 8, '--delay', 16, 5)
+            time.sleep(.25)
+            books_path = output / '01f-picker-psalms.png'
+            shot(wid).crop(picker_area).save(books_path)
+            px, py = locate_word(books_path, ('psalm', 'psalms'))
+            click(picker_area[0] + px, picker_area[1] + py)
+            grid = (223, 163, 527, 451)
+            check_text(shot(wid), ('8', '15'), '01g-psalms-chapters-at-top', output, crop=grid)
+            x('mousemove', 340, 270, 'click', '--repeat', 18, '--delay', 16, 5)
+            time.sleep(.25)
+            last = shot(wid)
+            check_text(last, ('149', '150'), '01h-psalms-chapters-at-bottom', output, crop=grid)
+            px, py = locate_word(output / '01h-psalms-chapters-at-bottom.png', ('150',))
+            click(grid[0] + px, grid[1] + py)
+            wait(lambda: saved(bookIndex=18, chapterIndex=149), 'Psalm 150 could not be selected')
+            click(80, 94)
+            x('mousemove', 130, 270, 'click', '--repeat', 30, '--delay', 12, 4)
+            time.sleep(.25)
+            click(80, 155)
+            click(249, 178)
+            wait(lambda: saved(bookIndex=0, chapterIndex=0), 'could not return to Genesis 1 after scrolling up')
+
             press('Right')
             wait(lambda: saved(chapterIndex=1), 'Right did not persist Genesis 2')
             check_text(shot(wid), ('genesis 2', 'thus the heavens'), '02-next-chapter', output)
@@ -202,6 +243,14 @@ def main():
             click(475, 93)
             wait(lambda: saved(parallelMode='chapters', secondaryChapterIndex=1), 'Chapters mode failed')
             check_text(shot(wid), ('genesis 1', 'genesis 2', 'thus the heavens'), '07-chapter-parallel', output)
+            click(1120, 141)
+            sec_books = (651, 165, 824, 365)
+            check_text(shot(wid), ('genesis', 'exodus'), '07b-secondary-picker-before-wheel', output, crop=sec_books)
+            x('mousemove', 729, 263, 'click', 5)
+            time.sleep(.25)
+            moved = check_text(shot(wid), ('leviticus', 'numbers'), '07c-secondary-picker-after-wheel', output, crop=sec_books)
+            assert 'exodus' not in moved.lower(), 'secondary picker still scrolls slowly'
+            press('Escape')
             x('windowsize', wid, 820, 720)
             time.sleep(.8)
             narrow = shot(wid)
