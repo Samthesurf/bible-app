@@ -799,8 +799,8 @@ priv fn rail_icon_btn(mut v: ui.View<Msg>, key: str, icon: Option<ui.ImageId>, h
         })
         v.button_box("btn", "", .Fill, .Fill, st, move msg)
         let chosen = if hovered { match hover_icon { Option.Some(h) => h, Option.None => icon } } else { icon }
-        v.col("ink", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 3.0, top: 2.0, right: 3.0, bottom: 2.0 } }) { mut v =>
-            v.image_styled("glyph", ui.Size { w: 22.0, h: 22.0 }, chosen, ui.StyleId.none())
+        v.col("ink", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 4.0 } }) { mut v =>
+            v.image_styled("glyph", ui.Size { w: 18.0, h: 18.0 }, chosen, ui.StyleId.none())
         }
     }
 }

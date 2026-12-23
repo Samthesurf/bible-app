@@ -120,7 +120,7 @@ def main():
                 y0, y1 = min(y for _, y in ink), max(y for _, y in ink)
                 assert abs((x0 + x1) - (bx0 + bx1)) <= 3, (label, ink)
                 assert abs((y0 + y1) - (by0 + by1)) <= 3, (label, ink)
-                assert x1 - x0 >= 10 and y1 - y0 >= 10, (label, ink)
+                assert x1 - x0 >= 8 and y1 - y0 >= 8, (label, ink)
                 if label == 'play':
                     ratio = (y1 - y0 + 1) / (x1 - x0 + 1)
                     assert 1.0 <= ratio <= 1.35, f'play triangle is not equilateral-like: {ratio}'
