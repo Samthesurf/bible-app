@@ -1,6 +1,6 @@
 # Bible App: native Blood port
 
-The Linux reader uses Blood v0.0.19 and its native `ui` and `ui.app` packages. It has no React, Electron, Wails, WebKit, or browser renderer. Python is only used for the optional audio worker and the existing Kokoro ONNX sidecar. The original Electron and Wails implementations remain in the repo.
+The Linux reader uses Blood v0.0.20 and its native `ui` and `ui.app` packages. It has no React, Electron, Wails, WebKit, or browser renderer. Python is only used for the optional audio worker and the existing Kokoro ONNX sidecar. The original Electron and Wails implementations remain in the repo.
 
 ## Run
 
@@ -19,7 +19,7 @@ This is not a parity-complete replacement. Linux x86-64 X11 is the only exercise
 
 ## Build on Linux x86-64
 
-Install the [Blood 0.0.19 release compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 19, binutils, Git, and a Python environment with Pillow. Install the development headers for Wayland, XCB, XCB RandR, xkbcommon, HarfBuzz, FreeType, fontconfig and Vulkan. A working Vulkan driver is also required to run the application. `libdbus-1-dev` enables optional native integration if available.
+Install the [Blood 0.0.20 release compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.20), Clang 19, binutils, Git, and a Python environment with Pillow. Install the development headers for Wayland, XCB, XCB RandR, xkbcommon, HarfBuzz, FreeType, fontconfig and Vulkan. A working Vulkan driver is also required to run the application. `libdbus-1-dev` enables optional native integration if available.
 
 The [wgpu-native v29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) supplies Linux x86-64 headers and a shared library. Extract `wgpu-linux-x86_64-release.zip` into a folder and put `include/webgpu/*.h` under `/usr/local/include/webgpu/` and `lib/libwgpu_native.so` under `/usr/local/lib/`. Put the matching release's `LICENSE.APACHE` and `LICENSE.MIT` in the extracted folder. The release ZIP SHA-256 is `95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a`.
 
@@ -32,7 +32,7 @@ PYTHON_FOR_ASSETS=/path/to/python-with-Pillow \
     ./tools/build-linux.sh
 ```
 
-You can point `BLOOD_SDK_CHECKOUT` at an existing clone that has the pinned v0.0.19 tag. The build checks that the tag resolves to `2d107f137191b2c89b36998034017627a48fbf34`, stages the required official SDK packages as local workspace members, runs the Blood release tests, and builds a stripped executable. Blood 0.0.19 rejects the UI library's Linux linker metadata assembly when compiled as a fetched external package. The build uses the documented local workspace path and does not relax external package checks.
+You can point `BLOOD_SDK_CHECKOUT` at a checkout with the pinned v0.0.20 tag at `aca318dd3399d2e5fd63f1c4ac201eb34419c615`. The builder stages the official SDK packages as local workspace members, runs the Blood release tests, and builds a stripped executable. It does not relax external package checks. If your output directory holds an older SDK clone, pass the new checkout explicitly or use a fresh output directory, for example `./tools/build-linux.sh out/v0.0.20`.
 
 The builder copies the exact WebGPU runtime into `out/dist/lib` and preserves required license notices. The app uses only the reader's local data directory and separate profile during ordinary reading.
 
@@ -40,4 +40,4 @@ The builder copies the exact WebGPU runtime into `out/dist/lib` and preserves re
 
 `python3 -m unittest -q test_audio_worker` runs the isolated synthetic audio suite. The X11 probes in `tools/` use real input and rendered frames. `smoke_linux.py` checks the reader with real corpus data; `smoke_text_spacing.py` verifies wrapped line spacing; `smoke_audio_linux.py` uses a supplied Kokoro model and installed `mpv`. Run them under `xvfb-run -a --server-args='-screen 0 1440x1024x24'` with Pillow and psutil installed in the Python environment. `smoke_linux.py` also needs `xdotool`, `tesseract`, and `xclip`.
 
-`tools/bench_linux.py` measures fresh process launches to the first rendered verse, real Right-arrow chapter changes, process-tree memory, and on-disk sizes. It calibrates a separate first-verse pixel reference for each reader before timing, then interleaves the readers on the same machine. Warm filesystem caches, VM scheduling, and software graphics limit how far the times generalize. See the [measured Linux results](benchmarks/Bible-App-Blood-benchmarks.md).
+`tools/bench_linux.py` measures fresh process launches to the first rendered verse, real Right-arrow chapter changes, process-tree memory, and on-disk sizes. It calibrates a separate first-verse pixel reference for each reader before timing, then interleaves the readers on the same machine. Warm filesystem caches, VM scheduling, and software graphics limit how far the times generalize. See the [Blood 0.0.19 benchmark results](benchmarks/Bible-App-Blood-benchmarks.md) for the original port comparison.
