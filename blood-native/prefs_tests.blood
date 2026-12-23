@@ -1,0 +1,471 @@
+namespace bibleapp.prefs;
+
+/// A fully custom prefs value used by the roundtrip tests.
+priv fn custom_prefs() -> Prefs {
+    Prefs {
+        theme: "dark",
+        font_size: 22.0,
+        line_height: 2.0,
+        tts_voice: "af_bella",
+        tts_speed: 1.5,
+        translation_abbr: "WEB",
+        book_index: 40,
+        chapter_index: 3,
+        parallel_mode: "chapters",
+        secondary_abbr: .Some("ASV"),
+        secondary_book_index: 40,
+        secondary_chapter_index: 4,
+        compare_selected_abbrs: .Some(["KJV", "WEB"]),
+    }
+}
+
+/// Asserts the defaults the Electron and Wails apps start from.
+priv fn assert_defaults(p: Prefs) {
+    assert p.theme == "light"
+    assert p.font_size == 18.0
+    assert p.line_height == 1.7
+    assert p.tts_voice == "af_heart"
+    assert p.tts_speed == 1.0
+    assert p.translation_abbr == "KJV"
+    assert p.book_index == 0
+    assert p.chapter_index == 0
+    assert p.parallel_mode == "translations"
+    match p.secondary_abbr {
+        .Some(abbr) => assert abbr == "NKJV",
+        .None => assert false,
+    }
+    assert p.secondary_book_index == 0
+    assert p.secondary_chapter_index == 1
+    assert p.compare_selected_abbrs is .None
+}
+
+test "initialization defaults match the original settings" {
+    assert_defaults(Prefs.defaults())
+    assert_defaults(Prefs {})
+}
+
+test "path prefers BIBLE_BLOOD_CONFIG, then XDG_CONFIG_HOME, then HOME/.config" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BIBLE_BLOOD_CONFIG", "/tmp/bible-test-override/settings.json")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/bible-test-xdg")
+        std.sys.Env.Test.set("HOME", "/tmp/bible-test-home")
+        assert path() == "/tmp/bible-test-override/settings.json"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/bible-test-xdg")
+        std.sys.Env.Test.set("HOME", "/tmp/bible-test-home")
+        assert path() == "/tmp/bible-test-xdg/bible-app-blood/settings.json"
+        let legacy: Vec<str> = legacy_paths()
+        assert legacy.len() == 2
+        assert legacy[0] == "/tmp/bible-test-xdg/bible-app/settings.json"
+        assert legacy[1] == "/tmp/bible-test-xdg/Bible App/settings.json"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/tmp/bible-test-home")
+        assert path() == "/tmp/bible-test-home/.config/bible-app-blood/settings.json"
+        let legacy: Vec<str> = legacy_paths()
+        assert legacy.len() == 2
+        assert legacy[0] == "/tmp/bible-test-home/.config/bible-app/settings.json"
+    }
+}
+
+test "save then load round trips, creates parent dirs, and writes camelCase keys" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "deep/nested/bible-app-blood/settings.json")
+        save(own, custom_prefs())?
+        let text: str = std.sys.Fs.read_text(own)?
+        assert text.contains("\"theme\"")
+        assert text.contains("\"fontSize\"")
+        assert text.contains("\"translationAbbr\"")
+        assert text.contains("\"secondaryChapterIndex\"")
+        assert text.contains("\"compareSelectedAbbrs\"")
+        assert !text.contains("font_size")
+        assert !text.contains("parallelEnabled")
+        let loaded: Prefs = load(own)?
+        assert loaded.theme == "dark"
+        assert loaded.font_size == 22.0
+        assert loaded.line_height == 2.0
+        assert loaded.tts_voice == "af_bella"
+        assert loaded.tts_speed == 1.5
+        assert loaded.translation_abbr == "WEB"
+        assert loaded.book_index == 40
+        assert loaded.chapter_index == 3
+        assert loaded.parallel_mode == "chapters"
+        match loaded.secondary_abbr {
+            .Some(abbr) => assert abbr == "ASV",
+            .None => assert false,
+        }
+        assert loaded.secondary_book_index == 40
+        assert loaded.secondary_chapter_index == 4
+        match loaded.compare_selected_abbrs {
+            .Some(abbrs) => {
+                assert abbrs.len() == 2
+                assert abbrs[0] == "KJV"
+                assert abbrs[1] == "WEB"
+            },
+            .None => assert false,
+        }
+        let typed: Prefs = std.json.decode<Prefs>(text)?
+        assert typed.translation_abbr == "WEB"
+        assert typed.book_index == 40
+    }
+}
+
+test "save normalizes out of range and malformed in-memory values" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-normalize")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "settings.json")
+        let bad: Prefs = Prefs {
+            theme: "neon",
+            font_size: 999.0,
+            line_height: 0.1,
+            tts_voice: "",
+            tts_speed: 42.0,
+            translation_abbr: "",
+            book_index: -5,
+            chapter_index: 2,
+            parallel_mode: "sideways",
+            secondary_abbr: .Some(""),
+            secondary_book_index: -1,
+            secondary_chapter_index: -9,
+            compare_selected_abbrs: .Some([]),
+        }
+        save(own, bad)?
+        let loaded: Prefs = load(own)?
+        assert loaded.chapter_index == 2
+        assert loaded.theme == "light"
+        assert loaded.font_size == 18.0
+        assert loaded.line_height == 1.7
+        assert loaded.tts_voice == "af_heart"
+        assert loaded.tts_speed == 1.0
+        assert loaded.translation_abbr == "KJV"
+        assert loaded.book_index == 0
+        assert loaded.parallel_mode == "translations"
+        assert loaded.secondary_abbr is .None
+        assert loaded.secondary_book_index == 0
+        assert loaded.secondary_chapter_index == 1
+        assert loaded.compare_selected_abbrs is .None
+    }
+}
+
+test "sparse legacy keys fall back to defaults field by field" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-sparse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "settings.json")
+        std.sys.Fs.write(own, std.bytes.of_str("{\"theme\":\"sepia\",\"translationAbbr\":\"ASV\",\"unknownFutureKey\":true}"))?
+        let loaded: Prefs = load(own)?
+        assert loaded.theme == "sepia"
+        assert loaded.translation_abbr == "ASV"
+        assert loaded.font_size == 18.0
+        assert loaded.tts_voice == "af_heart"
+        assert loaded.book_index == 0
+        assert loaded.secondary_chapter_index == 1
+        assert loaded.compare_selected_abbrs is .None
+    }
+}
+
+test "one bad field keeps the valid fields around it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-badfield")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "settings.json")
+        let text: str = "{\"theme\":\"dark\",\"fontSize\":\"big\",\"lineHeight\":99,\"ttsSpeed\":1.25,\"bookIndex\":7,\"chapterIndex\":-3,\"parallelMode\":\"bogus\",\"secondaryAbbr\":null,\"compareSelectedAbbrs\":null,\"translationAbbr\":\"WEB\"}"
+        std.sys.Fs.write(own, std.bytes.of_str(text))?
+        let loaded: Prefs = load(own)?
+        assert loaded.theme == "dark"
+        assert loaded.translation_abbr == "WEB"
+        assert loaded.book_index == 7
+        assert loaded.tts_speed == 1.25
+        assert loaded.font_size == 18.0
+        assert loaded.line_height == 1.7
+        assert loaded.chapter_index == 0
+        assert loaded.parallel_mode == "translations"
+        assert loaded.secondary_abbr is .None
+        assert loaded.compare_selected_abbrs is .None
+    }
+}
+
+test "compare selection drops bad entries and an empty selection means show all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-compare")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "settings.json")
+        std.sys.Fs.write(own, std.bytes.of_str("{\"compareSelectedAbbrs\":[\"KJV\",\"\",3,\"NKJV\"]}"))?
+        let loaded: Prefs = load(own)?
+        match loaded.compare_selected_abbrs {
+            .Some(abbrs) => {
+                assert abbrs.len() == 2
+                assert abbrs[0] == "KJV"
+                assert abbrs[1] == "NKJV"
+            },
+            .None => assert false,
+        }
+        std.sys.Fs.write(own, std.bytes.of_str("{\"compareSelectedAbbrs\":[]}"))?
+        let emptied: Prefs = load(own)?
+        assert emptied.compare_selected_abbrs is .None
+    }
+}
+
+test "first start imports the Wails baseline read only when own settings are missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-import")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "bible-app-blood/settings.json")
+        let legacy: str = std.path.join(base, "bible-app/settings.json")
+        let legacy_text: str = "{\"theme\":\"dark\",\"bookIndex\":12,\"secondaryChapterIndex\":5}"
+        std.sys.Fs.make_dir_all(std.path.join(base, "bible-app"))?
+        std.sys.Fs.write(legacy, std.bytes.of_str(legacy_text))?
+        let imported: Prefs = load_or_import_from(own, [legacy.clone()])?
+        assert imported.theme == "dark"
+        assert imported.book_index == 12
+        assert imported.secondary_chapter_index == 5
+        assert imported.font_size == 18.0
+        assert std.sys.Fs.read_text(legacy)? == legacy_text
+        assert !std.sys.Fs.exists(own)?
+        save(own, imported)?
+        let after: Prefs = load(own)?
+        assert after.theme == "dark"
+        assert after.book_index == 12
+        std.sys.Fs.read_text(legacy)?
+        assert std.sys.Fs.read_text(legacy)? == legacy_text
+    }
+}
+
+test "first start imports the Electron baseline when the Wails file is absent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-import-electron")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "bible-app-blood/settings.json")
+        let wails: str = std.path.join(base, "bible-app/settings.json")
+        let electron: str = std.path.join(base, "Bible App/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(base, "Bible App"))?
+        std.sys.Fs.write(electron, std.bytes.of_str("{\"theme\":\"sepia\",\"chapterIndex\":9}"))?
+        let imported: Prefs = load_or_import_from(own, [wails, electron.clone()])?
+        assert imported.theme == "sepia"
+        assert imported.chapter_index == 9
+        assert !std.sys.Fs.exists(own)?
+    }
+}
+
+test "own settings win over legacy settings on later starts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-ownwins")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "bible-app-blood/settings.json")
+        let legacy: str = std.path.join(base, "bible-app/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(base, "bible-app-blood"))?
+        std.sys.Fs.make_dir_all(std.path.join(base, "bible-app"))?
+        std.sys.Fs.write(own, std.bytes.of_str("{\"theme\":\"light\"}"))?
+        std.sys.Fs.write(legacy, std.bytes.of_str("{\"theme\":\"dark\"}"))?
+        let loaded: Prefs = load_or_import_from(own, [legacy.clone()])?
+        assert loaded.theme == "light"
+    }
+}
+
+test "load_or_import picks up the env legacy path" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-env-import")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", base)
+        let legacy: str = std.path.join(base, "bible-app/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(base, "bible-app"))?
+        std.sys.Fs.write(legacy, std.bytes.of_str("{\"theme\":\"dark\",\"fontSize\":20}"))?
+        let own: str = path()
+        assert own == std.path.join(base, "bible-app-blood/settings.json")
+        let loaded: Prefs = load_or_import(own)?
+        assert loaded.theme == "dark"
+        assert loaded.font_size == 20.0
+        assert !std.sys.Fs.exists(own)?
+    }
+}
+
+test "missing own and legacy files load as defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "bible-app-blood/settings.json")
+        let legacy: str = std.path.join(base, "bible-app/settings.json")
+        assert_defaults(load(own)?)
+        assert_defaults(load_or_import_from(own, [legacy])?)
+    }
+}
+
+test "corrupt own settings fail loudly and are never overwritten" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "settings.json")
+        let corrupt: str = "{ this is not json"
+        std.sys.Fs.write(own, std.bytes.of_str(corrupt))?
+        let load_outcome: Option<Error> = try {
+            let _ = load(own)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match load_outcome {
+            .Some(err) => {
+                assert err is .Corrupt { .. }
+                assert err.message().contains(own)
+            },
+            .None => assert false,
+        }
+        let save_outcome: Option<Error> = try {
+            save(own, custom_prefs())?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match save_outcome {
+            .Some(err) => assert err is .Corrupt { .. },
+            .None => assert false,
+        }
+        assert std.sys.Fs.read_text(own)? == corrupt
+        let import_outcome: Option<Error> = try {
+            let _ = load_or_import_from(own, [])?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match import_outcome {
+            .Some(err) => assert err is .Corrupt { .. },
+            .None => assert false,
+        }
+        assert std.sys.Fs.read_text(own)? == corrupt
+        std.sys.Fs.write(own, std.bytes.of_str("[1,2,3]"))?
+        let shape_outcome: Option<Error> = try {
+            let _ = load(own)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match shape_outcome {
+            .Some(err) => assert err is .Corrupt { .. },
+            .None => assert false,
+        }
+        assert std.sys.Fs.read_text(own)? == "[1,2,3]"
+    }
+}
+
+test "corrupt legacy settings fail without touching the legacy file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-legacy-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "bible-app-blood/settings.json")
+        let legacy: str = std.path.join(base, "bible-app/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(base, "bible-app"))?
+        std.sys.Fs.write(legacy, std.bytes.of_str("not json at all"))?
+        let outcome: Option<Error> = try {
+            let _ = load_or_import_from(own, [legacy.clone()])?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match outcome {
+            .Some(err) => {
+                assert err is .Corrupt { .. }
+                assert err.message().contains(legacy)
+            },
+            .None => assert false,
+        }
+        assert std.sys.Fs.read_text(legacy)? == "not json at all"
+        assert !std.sys.Fs.exists(own)?
+    }
+}
+
+test "save refuses legacy paths, empty paths, and unwritable parents with actionable errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-refuse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let legacy: str = std.path.join(base, "bible-app/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(base, "bible-app"))?
+        std.sys.Fs.write(legacy, std.bytes.of_str("{\"theme\":\"dark\"}"))?
+        let legacy_outcome: Option<Error> = try {
+            save(legacy, custom_prefs())?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match legacy_outcome {
+            .Some(err) => assert err is .ProtectedPath { .. },
+            .None => assert false,
+        }
+        assert std.sys.Fs.read_text(legacy)? == "{\"theme\":\"dark\"}"
+        let empty_outcome: Option<Error> = try {
+            save("", custom_prefs())?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match empty_outcome {
+            .Some(err) => assert err is .InvalidPath { .. },
+            .None => assert false,
+        }
+        let blocker: str = std.path.join(base, "blocker")
+        std.sys.Fs.write(blocker, std.bytes.of_str("a file, not a directory"))?
+        let blocked: str = std.path.join(blocker, "settings.json")
+        let blocked_outcome: Option<Error> = try {
+            save(blocked, custom_prefs())?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match blocked_outcome {
+            .Some(err) => {
+                assert err is .Io { .. }
+                let msg: str = err.message()
+                assert msg.contains(blocked) || msg.contains(blocker)
+            },
+            .None => assert false,
+        }
+        assert std.sys.Fs.read_text(blocker)? == "a file, not a directory"
+    }
+}
+
+test "non object and empty files are corrupt, binary files are corrupt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bible-prefs-shapes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let own: str = std.path.join(base, "settings.json")
+        std.sys.Fs.write(own, std.bytes.of_str(""))?
+        let empty_outcome: Option<Error> = try {
+            let _ = load(own)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match empty_outcome {
+            .Some(err) => assert err is .Corrupt { .. },
+            .None => assert false,
+        }
+        std.sys.Fs.write(own, [255u8, 254u8, 253u8])?
+        let binary_outcome: Option<Error> = try {
+            let _ = load(own)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match binary_outcome {
+            .Some(err) => assert err is .Corrupt { .. },
+            .None => assert false,
+        }
+    }
+}

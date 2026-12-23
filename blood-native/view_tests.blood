@@ -1,0 +1,468 @@
+// Widget and unit tests for bibleapp.view. Run with `blood test`.
+namespace bibleapp.view.tests
+
+priv struct TestApp { model: bibleapp.view.Model }
+
+priv fn fixture_chapter(book: str, chapter: u64, abbr: str) -> bibleapp.view.Chapter {
+    let verses: Vec<str> = []
+    verses.push("In the beginning God created the heaven and the earth.")
+    verses.push("Sample text for ${book} chapter ${chapter} verse two in ${abbr}.")
+    verses.push("And God said, Let there be light: and there was light.")
+    bibleapp.view.Chapter {
+        book_name: book.clone()
+        chapter_number: chapter
+        translation_abbr: abbr.clone()
+        translation_name: abbr.clone()
+        copyright: "Test fixture"
+        verses
+    }
+}
+
+priv fn fixture_model() -> bibleapp.view.Model {
+    let catalog: Vec<bibleapp.view.Translation> = []
+    catalog.push(bibleapp.view.Translation { abbr: "KJV", name: "King James Version", copyright: "Public domain", books: 3u64, chapters: 111u64, verses: 0u64 })
+    catalog.push(bibleapp.view.Translation { abbr: "NKJV", name: "New King James Version", copyright: "Fixture", books: 3u64, chapters: 111u64, verses: 0u64 })
+    catalog.push(bibleapp.view.Translation { abbr: "WEB", name: "World English Bible", copyright: "Public domain", books: 3u64, chapters: 111u64, verses: 0u64 })
+    let books: Vec<bibleapp.view.Book> = []
+    books.push(bibleapp.view.Book { name: "Genesis", chapter_count: 50u64 })
+    books.push(bibleapp.view.Book { name: "Exodus", chapter_count: 40u64 })
+    books.push(bibleapp.view.Book { name: "John", chapter_count: 21u64 })
+    let voices: Vec<bibleapp.view.Voice> = []
+    voices.push(bibleapp.view.Voice { id: "af_heart", name: "Heart", group: "American Female" })
+    voices.push(bibleapp.view.Voice { id: "am_adam", name: "Adam", group: "American Male" })
+    bibleapp.view.Model {
+        catalog
+        books
+        voices
+        chapter: Option.Some(fixture_chapter("Genesis", 1u64, "KJV"))
+        secondary_chapter: Option.Some(fixture_chapter("Genesis", 2u64, "NKJV"))
+        tts_available: true
+        tts_cache_count: 3u64
+        tts_cache_source: "local"
+    }
+}
+
+priv fn reload_primary(m: bibleapp.view.Model) -> bibleapp.view.Model {
+    let out = m.clone()
+    if out.book_index < out.books.len() {
+        let picked = out.books.get_cloned(out.book_index)
+        match picked {
+            Option.Some(b) => {
+                out.chapter = Option.Some(fixture_chapter(b.name, out.chapter_index + 1u64, out.translation_abbr.clone()))
+            }
+            Option.None => {}
+        }
+    }
+    out
+}
+
+priv fn step_primary(m: bibleapp.view.Model, forward: bool) -> bibleapp.view.Model {
+    let out = m.clone()
+    if forward {
+        if out.book_index < out.books.len() {
+            let picked = out.books.get_cloned(out.book_index)
+            match picked {
+                Option.Some(b) => {
+                    if out.chapter_index + 1u64 < b.chapter_count {
+                        out.chapter_index += 1u64
+                    } else if out.book_index + 1u64 < out.books.len() {
+                        out.book_index += 1u64
+                        out.chapter_index = 0u64
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    } else {
+        if out.chapter_index > 0u64 {
+            out.chapter_index -= 1u64
+        } else if out.book_index > 0u64 {
+            out.book_index -= 1u64
+            let picked = out.books.get_cloned(out.book_index)
+            match picked {
+                Option.Some(b) => { out.chapter_index = if b.chapter_count == 0u64 { 0u64 } else { b.chapter_count - 1u64 } }
+                Option.None => {}
+            }
+        }
+    }
+    reload_primary(out)
+}
+
+priv fn fixture_hits() -> Vec<bibleapp.view.SearchHit> {
+    let hits: Vec<bibleapp.view.SearchHit> = []
+    hits.push(bibleapp.view.SearchHit { book_index: 0u64, chapter_index: 0u64, verse_index: 0u64, reference: "Genesis 1:1", text: "In the beginning God created the heaven and the earth." })
+    hits.push(bibleapp.view.SearchHit { book_index: 0u64, chapter_index: 0u64, verse_index: 2u64, reference: "Genesis 1:3", text: "And God said, Let there be light: and there was light." })
+    hits
+}
+
+priv fn test_draw(s: TestApp, mut v: ui.View<bibleapp.view.Msg>) {
+    bibleapp.view.draw(s.model.clone(), mut v)
+}
+
+priv fn test_on(mut s: TestApp, move msg: bibleapp.view.Msg, move cmds: ui.Cmds<bibleapp.view.Msg>) -> ui.Cmds<bibleapp.view.Msg> {
+    let searched = false
+    match msg.clone() {
+        bibleapp.view.Msg.NextChapter => { s.model = step_primary(s.model.clone(), true) }
+        bibleapp.view.Msg.PrevChapter => { s.model = step_primary(s.model.clone(), false) }
+        bibleapp.view.Msg.Navigate { book, chapter } => {
+            s.model.book_index = book
+            s.model.chapter_index = chapter
+            s.model = reload_primary(s.model.clone())
+        }
+        bibleapp.view.Msg.SecondaryNavigate { book, chapter } => {
+            s.model.secondary_book_index = book
+            s.model.secondary_chapter_index = chapter
+            let picked = s.model.books.get_cloned(book)
+            match picked {
+                Option.Some(b) => { s.model.secondary_chapter = Option.Some(fixture_chapter(b.name, chapter + 1u64, s.model.secondary_abbr.clone())) }
+                Option.None => {}
+            }
+        }
+        bibleapp.view.Msg.SelectTranslation { abbr } => {
+            s.model.translation_abbr = abbr
+            s.model = reload_primary(s.model.clone())
+        }
+        bibleapp.view.Msg.SelectSecondaryTranslation { abbr } => {
+            s.model.secondary_abbr = abbr.clone()
+            let picked = s.model.books.get_cloned(s.model.secondary_book_index)
+            match picked {
+                Option.Some(b) => { s.model.secondary_chapter = Option.Some(fixture_chapter(b.name, s.model.secondary_chapter_index + 1u64, abbr.clone())) }
+                Option.None => {}
+            }
+        }
+        bibleapp.view.Msg.SearchChanged { query } => {
+            searched = query.len() >= 2u64
+        }
+        bibleapp.view.Msg.SearchMove { delta: _ } => {}
+        bibleapp.view.Msg.SearchSubmit => {
+            let n = s.model.search_hits.len()
+            if n > 0u64 {
+                let ix = match s.model.search_active {
+                    Option.Some(a) => if a < n { a } else { 0u64 }
+                    Option.None => 0u64
+                }
+                let picked = s.model.search_hits.get_cloned(ix)
+                match picked {
+                    Option.Some(hit) => {
+                        s.model.book_index = hit.book_index
+                        s.model.chapter_index = hit.chapter_index
+                        s.model = reload_primary(s.model.clone())
+                        s.model.status = "Jumped to ${hit.reference}"
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        bibleapp.view.Msg.SearchHitPressed { index } => {
+            let picked = s.model.search_hits.get_cloned(index)
+            match picked {
+                Option.Some(hit) => {
+                    s.model.book_index = hit.book_index
+                    s.model.chapter_index = hit.chapter_index
+                    s.model = reload_primary(s.model.clone())
+                    s.model.status = "Jumped to ${hit.reference}"
+                }
+                Option.None => {}
+            }
+        }
+        bibleapp.view.Msg.OpenCompare { column, verse } => {
+            let secondary = column == bibleapp.view.Column.Secondary
+            let (bname, chnum) = match s.model.chapter {
+                Option.Some(ch) => (ch.book_name.clone(), ch.chapter_number)
+                Option.None => ("".clone(), 1u64)
+            }
+            s.model.compare_reference = "${bname} ${chnum}:${verse + 1u64}"
+            s.model.compare_current_abbr = if secondary { s.model.secondary_abbr.clone() } else { s.model.translation_abbr.clone() }
+            let entries: Vec<bibleapp.view.CompareEntry> = []
+            for i in 0..s.model.catalog.len() {
+                let picked = s.model.catalog.get_cloned(i)
+                match picked {
+                    Option.Some(t) => {
+                        entries.push(bibleapp.view.CompareEntry {
+                            abbr: t.abbr.clone()
+                            name: t.name.clone()
+                            copyright: t.copyright.clone()
+                            text: "Fixture ${t.abbr} text for verse ${verse + 1u64}."
+                            loaded: true
+                        })
+                    }
+                    Option.None => {}
+                }
+            }
+            s.model.compare_entries = entries
+            s.model.compare_loading = false
+            s.model.compare_open = true
+            s.model.open_panel = bibleapp.view.Panel.None
+        }
+        bibleapp.view.Msg.PlayChapter => {
+            s.model.speaking = true
+            s.model.playback = bibleapp.view.Playback.Chapter
+            s.model.playing_verse = Option.Some(0u64)
+        }
+        bibleapp.view.Msg.StopPlayback => {
+            s.model.speaking = false
+            s.model.playback = bibleapp.view.Playback.Idle
+            s.model.playing_verse = Option.None
+            s.model.playing_secondary_verse = Option.None
+        }
+        bibleapp.view.Msg.PlayVerse { column, verse } => {
+            s.model.speaking = true
+            s.model.playback = bibleapp.view.Playback.Verse
+            if column == bibleapp.view.Column.Secondary {
+                s.model.playing_secondary_verse = Option.Some(verse)
+            } else {
+                s.model.playing_verse = Option.Some(verse)
+            }
+        }
+        bibleapp.view.Msg.PlaySelectionRange { column, start, end } => {
+            s.model.speaking = true
+            s.model.playback = bibleapp.view.Playback.Selection
+            s.model.sel_start = Option.Some(start)
+            s.model.sel_end = Option.Some(end)
+            s.model.sel_secondary = column == bibleapp.view.Column.Secondary
+            if column == bibleapp.view.Column.Secondary {
+                s.model.playing_secondary_verse = Option.Some(start)
+            } else {
+                s.model.playing_verse = Option.Some(start)
+            }
+        }
+        bibleapp.view.Msg.CopyVerse { column, verse } => {
+            let secondary = column == bibleapp.view.Column.Secondary
+            let _ = secondary
+            s.model.status = "Copy requested for verse ${verse + 1u64}"
+        }
+        _ => {}
+    }
+    s.model = bibleapp.view.apply_ui(s.model.clone(), msg)
+    if searched {
+        s.model.search_hits = fixture_hits()
+        s.model.search_searching = false
+        s.model.search_open = true
+    }
+    cmds
+}
+
+priv fn has_node(w: ui.Scene<bibleapp.view.Msg>, id: ui.Id) -> bool {
+    w.rect_of(id) is .Some(_)
+}
+
+priv fn click_id(mut w: ui.Scene<bibleapp.view.Msg>, mut app: TestApp, mut sh: ui.FakeShell, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    w.input_with(mut app, ui.Input.Move { x: cx, y: cy }, test_draw, test_on)
+    w.input_with(mut app, ui.Input.Down { x: cx, y: cy }, test_draw, test_on)
+    w.input_with(mut app, ui.Input.Up { x: cx, y: cy }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+}
+
+test "clean_verse_text strips cross reference markers and collapses space" {
+    assert bibleapp.view.clean_verse_text("In the beginning[a] God created.") == "In the beginning God created."
+    assert bibleapp.view.clean_verse_text("Text [b] more") == "Text more"
+    assert bibleapp.view.clean_verse_text("Word[aa]  next") == "Word next"
+    assert bibleapp.view.clean_verse_text("Keep [note] and [1] intact") == "Keep [note] and [1] intact"
+}
+
+test "apply_ui clamps settings and folds panels, selection, compare, and escape" {
+    let m = fixture_model()
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.SetFontSize { value: 99.0 })
+    assert m.font_size == 28.0
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.SetFontSize { value: 1.0 })
+    assert m.font_size == 14.0
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.SetLineHeight { value: 9.0 })
+    assert m.line_height == 2.2
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.SetTtsSpeed { value: 0.1 })
+    assert m.tts_speed == 0.5
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.TogglePanel { panel: bibleapp.view.Panel.BookChapter })
+    assert m.open_panel == bibleapp.view.Panel.BookChapter
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.TogglePanel { panel: bibleapp.view.Panel.BookChapter })
+    assert m.open_panel == bibleapp.view.Panel.None
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ModeChanged { mode: bibleapp.view.ViewMode.Chapters })
+    assert m.mode == bibleapp.view.ViewMode.Chapters
+    assert m.secondary_book_index == 0u64
+    assert m.secondary_chapter_index == 1u64
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 2u64 })
+    assert m.sel_start == Option.Some(2u64) && m.sel_end == Option.Some(2u64)
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 5u64 })
+    assert m.sel_start == Option.Some(2u64) && m.sel_end == Option.Some(5u64)
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 2u64 })
+    assert m.sel_start == Option.Some(2u64) && m.sel_end == Option.Some(2u64)
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 2u64 })
+    assert m.sel_start == Option.None && m.sel_end == Option.None
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleVerseSelect { column: bibleapp.view.Column.Primary, verse: 4u64 })
+    assert m.sel_start == Option.Some(4u64) && m.sel_end == Option.Some(4u64)
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ClearSelection)
+    assert m.sel_start == Option.None && m.sel_end == Option.None
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.ToggleCompareAbbr { abbr: "WEB" })
+    match m.compare_selected {
+        Option.Some(sel) => { assert sel.len() == 2u64 && !sel.contains("WEB") }
+        Option.None => { assert false }
+    }
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.CompareShowAll)
+    assert m.compare_selected == Option.None
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.CompareClear)
+    match m.compare_selected {
+        Option.Some(sel) => { assert sel.is_empty() }
+        Option.None => { assert false }
+    }
+    m.compare_open = true
+    m.open_panel = bibleapp.view.Panel.ComparePicker
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.EscapePressed)
+    assert m.compare_open && m.open_panel == bibleapp.view.Panel.None
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.EscapePressed)
+    assert !m.compare_open
+    m.search_open = true
+    m.search_hits = fixture_hits()
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.SearchMove { delta: 1i64 })
+    assert m.search_active == Option.Some(0u64)
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.SearchMove { delta: 1i64 })
+    assert m.search_active == Option.Some(1u64)
+    m = bibleapp.view.apply_ui(m, bibleapp.view.Msg.SearchMove { delta: 1i64 })
+    assert m.search_active == Option.Some(0u64)
+}
+
+test "view paints chrome and verse rows in a FakeShell scene" {
+    let w = ui.Scene.open<bibleapp.view.Msg>(512, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let app = TestApp { model: fixture_model() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    let root = ui.key("root").child("main")
+    assert has_node(w, root.child("header").child("search_wrap").child("search_field"))
+    assert has_node(w, root.child("toolbar").child("toolbar_r1").child("book_btn"))
+    assert has_node(w, root.child("toolbar").child("toolbar_r1").child("version_btn"))
+    assert has_node(w, root.child("toolbar").child("toolbar_r1").child("mode_single"))
+    assert has_node(w, root.child("reading").child("next_arrow"))
+    assert has_node(w, root.child("reading").child("read_scroll").child("read_center").child("page").child("pv0"))
+    assert has_node(w, root.child("reading").child("read_scroll").child("read_center").child("page").child("pv0").child("rail").child("play"))
+    assert has_node(w, root.child("reading").child("read_scroll").child("read_center").child("page").child("pv0").child("rail").child("cmp"))
+    assert has_node(w, root.child("footer").child("foot_col").child("copyright_text"))
+}
+
+test "arrow keys navigate chapters and book picker navigates on click" {
+    let w = ui.Scene.open<bibleapp.view.Msg>(512, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let app = TestApp { model: fixture_model() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Right }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert app.model.chapter_index == 1u64
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Left }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert app.model.chapter_index == 0u64
+    let book_btn = ui.key("root").child("main").child("toolbar").child("toolbar_r1").child("book_btn")
+    click_id(mut w, mut app, mut sh, book_btn)
+    let panel = ui.key("root").child("book_panel_layer").child("frame").child("prow").child("panel")
+    assert has_node(w, panel)
+    let chip = panel.child("book_panel_row").child("chapters_col").child("ch_row0").child("ch1")
+    assert has_node(w, chip)
+    click_id(mut w, mut app, mut sh, chip)
+    assert app.model.book_index == 0u64 && app.model.chapter_index == 1u64
+    assert app.model.open_panel == bibleapp.view.Panel.None
+    assert !has_node(w, ui.key("root").child("book_panel_layer"))
+}
+
+test "search field typing, arrow guard, move, and submit jump" {
+    let w = ui.Scene.open<bibleapp.view.Msg>(512, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let app = TestApp { model: fixture_model() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    let field_id = ui.key("root").child("main").child("header").child("search_wrap").child("search_field")
+    click_id(mut w, mut app, mut sh, field_id)
+    let typed = w.edit_field_with(mut app, field_id, ui.FieldChange {
+        operation: .Type
+        text: "begin"
+        selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+    }, test_draw, test_on)
+    assert typed
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert app.model.search_query == "begin"
+    assert app.model.search_hits.len() == 2u64
+    assert has_node(w, ui.key("root").child("search_panel_layer"))
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Left }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert app.model.book_index == 0u64 && app.model.chapter_index == 0u64
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert app.model.search_active == Option.Some(0u64)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert app.model.search_query == ""
+    assert !app.model.search_open
+    assert app.model.status == "Jumped to Genesis 1:1"
+}
+
+test "verse play and compare buttons emit domain actions and escape closes compare" {
+    let w = ui.Scene.open<bibleapp.view.Msg>(512, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let app = TestApp { model: fixture_model() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    let page = ui.key("root").child("main").child("reading").child("read_scroll").child("read_center").child("page")
+    click_id(mut w, mut app, mut sh, page.child("pv1").child("rail").child("play"))
+    assert app.model.playing_verse == Option.Some(1u64)
+    assert app.model.speaking
+    click_id(mut w, mut app, mut sh, page.child("pv1").child("rail").child("cmp"))
+    assert app.model.compare_open
+    assert has_node(w, ui.key("root").child("compare_layer"))
+    let picker_btn = ui.key("root").child("compare_layer").child("compare_frame").child("compare_sheet").child("compare_head").child("compare_picker_btn")
+    assert has_node(w, picker_btn)
+    click_id(mut w, mut app, mut sh, picker_btn)
+    assert app.model.open_panel == bibleapp.view.Panel.ComparePicker
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert app.model.compare_open
+    assert app.model.open_panel == bibleapp.view.Panel.None
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    assert !app.model.compare_open
+}
+
+test "narrow viewport stacks parallel columns" {
+    let w = ui.Scene.open<bibleapp.view.Msg>(512, 520.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let app = TestApp { model: fixture_model() }
+    app.model.mode = bibleapp.view.ViewMode.Translations
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    let reading = ui.key("root").child("main").child("reading")
+    let prim_id = reading.child("parallel_flow").child("stacked_cols").child("prim_col")
+    let sec_id = reading.child("parallel_flow").child("stacked_cols").child("sec_col")
+    assert has_node(w, prim_id)
+    assert has_node(w, sec_id)
+    let .Some(prim) = w.rect_of(prim_id) else { assert false; return }
+    let .Some(sec) = w.rect_of(sec_id) else { assert false; return }
+    assert prim.w > 350.0
+    assert sec.y > prim.y + 100.0
+}
+
+test "settings panel changes theme and font size, parallel mode paints both columns" {
+    let w = ui.Scene.open<bibleapp.view.Msg>(512, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let app = TestApp { model: fixture_model() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    let settings_btn = ui.key("root").child("main").child("toolbar").child("toolbar_r1").child("settings_btn")
+    click_id(mut w, mut app, mut sh, settings_btn)
+    let panel = ui.key("root").child("settings_panel_layer").child("frame").child("prow").child("panel")
+    assert has_node(w, panel)
+    let dark_btn = panel.child("settings_scroll").child("settings_col").child("theme_col").child("theme_row").child("theme_dark")
+    assert has_node(w, dark_btn)
+    click_id(mut w, mut app, mut sh, dark_btn)
+    assert app.model.theme == bibleapp.view.Theme.Dark
+    let inc_btn = panel.child("settings_scroll").child("settings_col").child("font_row").child("inc")
+    assert has_node(w, inc_btn)
+    click_id(mut w, mut app, mut sh, inc_btn)
+    assert app.model.font_size == 19.0
+    app.model.mode = bibleapp.view.ViewMode.Translations
+    app.model.open_panel = bibleapp.view.Panel.None
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText { advance: 8.5 }, test_draw)
+    let reading = ui.key("root").child("main").child("reading")
+    let flow = reading.child("wide_parallel").child("parallel_flow")
+    let cols = flow.child("side_by_side")
+    assert has_node(w, cols.child("prim_body").child("page").child("pv0"))
+    assert has_node(w, cols.child("sec_body").child("page").child("sv0"))
+}

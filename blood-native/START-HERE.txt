@@ -1,0 +1,27 @@
+Bible App for Linux x86-64
+
+Extract the whole archive. Run Bible-App, not the raw ELF, so the bundled
+native graphics library can be found. Example:
+
+    tar -xJf Bible-App-Blood-linux-x86_64.tar.xz
+    cd Bible-App-Blood
+    BIBLE_DATA_DIR=/path/to/bibles ./Bible-App
+
+Use the existing bibles folder containing index.json and the translation JSON
+files. The app also looks for bibles next to the launcher or in the working
+directory. Scripture files, credentials and speech models are not included.
+
+Tested on Ubuntu 26.04 x86-64 using X11. The binary requires glibc 2.38 or later
+and Linux graphics libraries from your distribution (a working Vulkan driver,
+XCB and XCB RandR, xkbcommon, Wayland client, FreeType, fontconfig, HarfBuzz).
+The native WebGPU library is included. Chromium and WebKit are not required.
+
+Reading is offline. For read-aloud, install Python 3 and mpv. Use an OpenRouter
+key in OPENROUTER_API_KEY, or install the Kokoro ONNX model, voices-v1.0.bin and
+its tts-venv with kokoro-onnx under ~/.local/share/bible-app-kokoro. Set
+KOKORO_MODEL if the ONNX filename differs from kokoro-v1.0.onnx.
+
+Settings are saved separately under ~/.config/bible-app-blood (or
+$XDG_CONFIG_HOME/bible-app-blood). Compatible Wails or Electron settings are
+imported without changing their files. To try a separate Blood profile, set
+BIBLE_BLOOD_CONFIG to an absolute settings.json path when launching.

@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Exercise the built reader with the real corpus in an isolated Xvfb session.
+
+Run with a Python environment providing Pillow and psutil. Requires tesseract,
+xdotool and xclip. Does not use credentials or modify an existing profile.
+"""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import time
+
+from PIL import ImageChops
+
+from bench_linux import clean_env, shot, stop_group, timed_frame, xdo
+
+
+def wait(predicate, label, timeout=7):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(.07)
+    raise AssertionError(label)
+
+
+def check_text(image, words, label, output, crop=None, psm=11):
+    path = output / (label + '.png')
+    if crop:
+        image = image.crop(crop)
+    image.save(path)
+    text = subprocess.run(['tesseract', str(path), 'stdout', '--psm', str(psm)],
+                          check=True, capture_output=True, text=True, timeout=8).stdout
+    compact = ' '.join(text.lower().split())
+    if not all(word.lower() in compact for word in words):
+        raise AssertionError(f'{label}: expected {words!r}; OCR saw {text!r}')
+    print('PASS', label, flush=True)
+    return text
+
+
+def x(*args):
+    result = xdo(*args)
+    if result.returncode:
+        raise RuntimeError(f'xdotool {args}: {result.stderr}')
+    return result.stdout
+
+
+def click(px, py):
+    x('mousemove', px, py, 'click', 1)
+    time.sleep(.20)
+
+
+def press(*keys):
+    x('key', '--clearmodifiers', *keys)
+    time.sleep(.20)
+
+
+def type_text(text):
+    x('type', '--clearmodifiers', '--delay', 13, text)
+    time.sleep(.70)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('binary', type=Path)
+    ap.add_argument('bibles', type=Path)
+    ap.add_argument('output', type=Path)
+    args = ap.parse_args()
+    output = args.output.resolve()
+    output.mkdir(parents=True)
+    bin_path, data = args.binary.resolve(), args.bibles.resolve()
+    profile = output / 'profile'
+    env = clean_env(profile, {'BIBLE_DATA_DIR': str(data)})
+    for key in list(env):
+        if key.startswith('BIBLE_TTS_') or key in ('KOKORO_MODEL', 'BIBLE_BLOOD_ASSETS'):
+            del env[key]
+    own = profile / 'config/bible-app-blood/settings.json'
+    legacy = profile / 'config/bible-app/settings.json'
+    legacy.parent.mkdir()
+    sentinel = b'{"theme":"light","chapterIndex":0,"translationAbbr":"KJV"}\n'
+    legacy.write_bytes(sentinel)
+
+    def saved(**values):
+        if not own.exists():
+            return False
+        current = json.loads(own.read_text())
+        return all(current.get(key) == value for key, value in values.items())
+
+    with (output / 'launch.log').open('wb') as log:
+        def run():
+            return subprocess.Popen([str(bin_path)], cwd=bin_path.parent, env=env,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+
+        proc = run()
+        try:
+            wid, _, _ = timed_frame(proc, 'Bible App', time.monotonic(), 12)
+            x('windowfocus', wid)
+            x('mousemove', 1320, 920)
+            time.sleep(.75)
+            init = shot(wid).crop((0, 0, 1280, 860))
+            check_text(init, ('bible app', 'genesis 1', 'in the beginning god created'),
+                       '01-default-reader', output)
+            assert legacy.read_bytes() == sentinel
+            assert not own.exists(), 'import must not write on startup'
+
+            press('Right')
+            wait(lambda: saved(chapterIndex=1), 'Right did not persist Genesis 2')
+            check_text(shot(wid), ('genesis 2', 'thus the heavens'), '02-next-chapter', output)
+            press('Left')
+            wait(lambda: saved(chapterIndex=0), 'Left did not persist Genesis 1')
+
+            first_verse = json.loads((data / 'KJV.json').read_text())['books'][0]['chapters'][0][0].strip()
+            click(389, 263)
+            clipboard = subprocess.run(['xclip', '-o', '-selection', 'clipboard'],
+                                       capture_output=True, text=True, timeout=3, check=True).stdout
+            assert clipboard == first_verse, 'clipboard contents differ from Genesis 1:1'
+            print('PASS 03-native-clipboard', flush=True)
+
+            x('mousemove', 422, 236, 'mousedown', 1)
+            time.sleep(.15)
+            x('mousemove', 652, 236)
+            time.sleep(.15)
+            x('mouseup', 1)
+            time.sleep(.2)
+            shot(wid).crop((0, 0, 1280, 860)).save(output / '03b-partial-selection.png')
+            press('ctrl+c')
+            selected = subprocess.run(['xclip', '-o', '-selection', 'clipboard'],
+                                      capture_output=True, text=True, timeout=3, check=True).stdout
+            assert selected == 'beginning God created the', f'partial selection was {selected!r}'
+            print('PASS 03b-character-precise-drag-and-copy', flush=True)
+            press('Escape')
+
+            click(311, 231)
+            time.sleep(.9)
+            x('mousemove', 1320, 920)
+            check_text(shot(wid), ('genesis 1:1', 'akjv', 'asv'), '04-catalog-order-compare', output)
+            press('Escape')
+
+            click(365, 93)
+            time.sleep(.3)
+            before = shot(wid)
+            check_text(before, ('genesis 1', 'nkjv', 'in the beginning'), '05-translation-parallel', output)
+            x('mousemove', 300, 510, 'click', '--repeat', 5, '5')
+            time.sleep(.5)
+            after = shot(wid)
+            for area in ((130, 200, 600, 650), (690, 200, 1130, 650)):
+                assert ImageChops.difference(before.crop(area), after.crop(area)).getbbox(), 'column did not scroll'
+            after.crop((0, 0, 1280, 860)).save(output / '06-synced-scroll.png')
+            print('PASS 06-synced-scroll', flush=True)
+
+            click(264, 93)
+            click(475, 93)
+            wait(lambda: saved(parallelMode='chapters', secondaryChapterIndex=1), 'Chapters mode failed')
+            check_text(shot(wid), ('genesis 1', 'genesis 2', 'thus the heavens'), '07-chapter-parallel', output)
+            x('windowsize', wid, 820, 720)
+            time.sleep(.8)
+            narrow = shot(wid)
+            check_text(narrow.crop((0, 0, 820, 720)), ('bible app', 'genesis 1', 'primary'),
+                       '08-narrow-stacked', output)
+            x('windowsize', wid, 1280, 860)
+            time.sleep(.6)
+            click(264, 93)
+
+            click(701, 33)
+            type_text('for god so loved')
+            check_text(shot(wid), ('john 3:16', 'for god so loved'), '09-live-search', output)
+            press('Down', 'Return')
+            wait(lambda: saved(bookIndex=42, chapterIndex=2), 'search did not jump to John 3')
+            check_text(shot(wid), ('john 3', 'nicodemus'), '10-search-navigation', output)
+
+            click(186, 94)
+            click(260, 139)
+            type_text('web')
+            check_text(shot(wid), ('world english bible',), '11-version-filter', output)
+            # First filtered result in the version panel is WEB.
+            click(245, 192)
+            wait(lambda: saved(translationAbbr='WEB', bookIndex=42, chapterIndex=2), 'WEB switch did not persist')
+            click(1231, 92)
+            img = shot(wid)
+            check_text(img, ('text settings', 'line spacing', 'theme'), '12-text-settings', output,
+                       crop=(940, 126, 1255, 286), psm=6)
+            # The Dark chip has a distinct solid fill, even if OCR misses its small light label.
+            mask = img.crop((940, 280, 1200, 334)).point(lambda c: 255 if c == 30 else 0)
+            points = [(x, y) for y in range(mask.height) for x in range(mask.width)
+                      if mask.getpixel((x, y)) == (255, 255, 255)]
+            assert len(points) > 500, 'Dark theme chip is not painted'
+            click(940 + (min(x for x, _ in points) + max(x for x, _ in points)) // 2,
+                  280 + (min(y for _, y in points) + max(y for _, y in points)) // 2)
+            wait(lambda: saved(theme='dark'), 'theme did not persist')
+            press('Escape')
+            x('mousemove', 1320, 920)
+            shot(wid).crop((0, 0, 1280, 860)).save(output / '13-reader-dark.png')
+        finally:
+            stop_group(proc)
+
+        proc = run()
+        try:
+            wid, _, _ = timed_frame(proc, 'Bible App', time.monotonic(), 12)
+            time.sleep(.7)
+            restored = shot(wid)
+            check_text(restored, ('john 3', 'now there was a man of the pharisees named nicodemus'),
+                       '14-restart-persistence', output)
+            assert max(restored.getpixel((640, 140))) < 40, 'persisted dark theme is not painted'
+            assert saved(theme='dark', translationAbbr='WEB', bookIndex=42, chapterIndex=2)
+            assert legacy.read_bytes() == sentinel
+        finally:
+            stop_group(proc)
+
+
+if __name__ == '__main__':
+    main()

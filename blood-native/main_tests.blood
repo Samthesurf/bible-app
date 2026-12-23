@@ -1,0 +1,63 @@
+namespace bibleapp
+
+test "reader hydrates the shipped JSON without defaulting away a valid position" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bible-controller")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let settings = std.path.join(dir, "prefs.json")
+        std.sys.write_text(settings, "{\"translationAbbr\":\"KJV\",\"chapterIndex\":1,\"theme\":\"sepia\"}")?
+        std.sys.write_text(std.path.join(dir, "index.json"), "[{\"abbr\":\"KJV\",\"name\":\"King James\"}]")?
+        std.sys.write_text(std.path.join(dir, "KJV.json"), "{\"abbr\":\"KJV\",\"name\":\"King James\",\"books\":[{\"name\":\"Genesis\",\"chapters\":[[\"First verse.\"],[\"Second chapter.\"],[\"Third chapter.\"]]}]}")?
+        let s = initialize(dir, settings, "")
+        assert s.model.catalog.len() == 1
+        assert s.model.chapter_index == 1
+        assert s.model.theme == bibleapp.view.Theme.Sepia
+        let c = s.model.chapter ?? bibleapp.view.Chapter {}
+        assert c.book_name == "Genesis"
+        assert c.verses[0] == "Second chapter."
+    }
+}
+
+test "settings save only the Blood profile and navigation uses the live reader" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bible-nav")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let settings = std.path.join(dir, "prefs.json")
+        std.sys.write_text(settings, "{}")?
+        std.sys.write_text(std.path.join(dir, "index.json"), "[{\"abbr\":\"KJV\",\"name\":\"King James\"}]")?
+        std.sys.write_text(std.path.join(dir, "KJV.json"), "{\"abbr\":\"KJV\",\"books\":[{\"name\":\"Genesis\",\"chapters\":[[\"First verse.\"],[\"Second chapter.\"]]}]}")?
+        let s = initialize(dir, settings, "")
+        let cmd = ui.Cmds.new<bibleapp.view.Msg>()
+        update(mut s, .NextChapter, mut cmd)
+        assert s.model.chapter_index == 1
+        update(mut s, .NextChapter, mut cmd)
+        assert s.model.chapter_index == 1
+        let q = bibleapp.prefs.load(settings)?
+        assert q.chapter_index == 1
+    }
+}
+
+test "verse comparison preserves catalog order without keeping the compared editions in RAM" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bible-compare")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        std.sys.write_text(std.path.join(dir, "index.json"), "[{\"abbr\":\"ASV\"},{\"abbr\":\"DLNT\"},{\"abbr\":\"KJV\"}]")?
+        std.sys.write_text(std.path.join(dir, "KJV.json"), "{\"abbr\":\"KJV\",\"books\":[{\"name\":\"Genesis\",\"chapters\":[[\"KJV sample.\"]]}]}")?
+        std.sys.write_text(std.path.join(dir, "ASV.json"), "{\"abbr\":\"ASV\",\"books\":[{\"name\":\"Genesis\",\"chapters\":[[\"ASV sample.\"]]}]}")?
+        std.sys.write_text(std.path.join(dir, "DLNT.json"), "{\"abbr\":\"DLNT\",\"books\":[{\"name\":\"Matthew\",\"chapters\":[[\"Wrong book.\"]]}]}")?
+        let s = initialize(dir, std.path.join(dir, "settings.json"), "")
+        let cmds = ui.Cmds.new<bibleapp.view.Msg>()
+        update(mut s, .OpenCompare { column: .Primary, verse: 0 }, mut cmds)
+        update(mut s, .CompareStep, mut cmds)
+        assert !s.model.compare_loading
+        assert s.model.compare_entries[0].abbr == "ASV"
+        assert s.model.compare_entries[0].text == "ASV sample."
+        assert s.model.compare_entries[1].abbr == "DLNT"
+        assert s.model.compare_entries[1].text == ""
+        assert s.model.compare_entries[2].text == "KJV sample."
+        assert s.cache.len() == 1u64
+    }
+}

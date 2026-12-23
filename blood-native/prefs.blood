@@ -1,0 +1,446 @@
+/// Durable settings for the native Blood Bible app.
+///
+/// The JSON keys, defaults, and value ranges mirror the original Electron
+/// and Wails apps, which persist one flat settings object through
+/// electron/store.ts and backend/store/store.go. Every key those apps write
+/// is kept here: theme, fontSize, lineHeight, ttsVoice, and ttsSpeed from
+/// SettingsContext; translationAbbr, bookIndex, chapterIndex, parallelMode,
+/// secondaryAbbr, secondaryBookIndex, and secondaryChapterIndex from
+/// BibleContext; and compareSelectedAbbrs from CompareContext.
+///
+/// parallelEnabled is deliberately absent: the original app never persists
+/// it, so parallel reading starts closed on every launch while the parallel
+/// mode and the secondary position are restored. catalog state is runtime
+/// data and is not persisted either.
+///
+/// The Blood app owns settings.json under bible-app-blood in the user config
+/// directory. It never writes the Electron or Wails settings files. On first
+/// start, when no Blood settings file exists yet, load_or_import reads a
+/// baseline settings file without modifying it, so the reader can migrate
+/// the values and save them under the Blood path.
+namespace bibleapp.prefs;
+
+/// Smallest accepted fontSize (SettingsContext FONT_SIZE_MIN).
+pub const FONT_SIZE_MIN: f64 = 14.0;
+/// Largest accepted fontSize (SettingsContext FONT_SIZE_MAX).
+pub const FONT_SIZE_MAX: f64 = 28.0;
+/// Smallest accepted lineHeight (SettingsContext LINE_HEIGHT_MIN).
+pub const LINE_HEIGHT_MIN: f64 = 1.4;
+/// Largest accepted lineHeight (SettingsContext LINE_HEIGHT_MAX).
+pub const LINE_HEIGHT_MAX: f64 = 2.2;
+/// Slowest accepted ttsSpeed from the settings popover slider.
+pub const TTS_SPEED_MIN: f64 = 0.5;
+/// Fastest accepted ttsSpeed from the settings popover slider.
+pub const TTS_SPEED_MAX: f64 = 2.0;
+/// Largest accepted book or chapter index. The reader still clamps the
+/// position against the loaded book list, exactly as the original app does.
+pub const MAX_INDEX: i64 = 10_000;
+
+/// Every persisted setting, with the original app defaults. JSON wire keys
+/// are camelCase while the Blood fields stay snake_case.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Prefs {
+    pub theme: str = "light",
+    pub font_size: f64 = 18.0,
+    pub line_height: f64 = 1.7,
+    pub tts_voice: str = "af_heart",
+    pub tts_speed: f64 = 1.0,
+    pub translation_abbr: str = "KJV",
+    pub book_index: i64 = 0,
+    pub chapter_index: i64 = 0,
+    pub parallel_mode: str = "translations",
+    pub secondary_abbr: Option<str> = Option.Some("NKJV"),
+    pub secondary_book_index: i64 = 0,
+    pub secondary_chapter_index: i64 = 1,
+    pub compare_selected_abbrs: Option<Vec<str>> = Option.None,
+}
+
+/// Why a load or save did not happen. Every variant carries enough context
+/// for message() to tell the user what to do next.
+pub enum Error {
+    Io { error: std.sys.IoError },
+    Corrupt { path: str, detail: str },
+    InvalidPath { path: str },
+    ProtectedPath { path: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+/// One actionable sentence for an Error: what failed, where, and the fix.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { error } => "could not access the settings file (${error}): check that its parent directory exists and is writable, then try again",
+        .Corrupt { path, detail } => "settings file $path is corrupt ($detail): move it aside or fix it by hand, then restart; the file was left on disk unchanged",
+        .InvalidPath { path } => "settings path is empty: set BIBLE_BLOOD_CONFIG or HOME/XDG_CONFIG_HOME, or pass an explicit settings path",
+        .ProtectedPath { path } => "refusing to overwrite the original app settings file at $path: save to the Blood settings path from path() instead",
+    }
+}
+
+/// The settings the app starts from when nothing is persisted yet.
+pub fn Prefs.defaults() -> Prefs {
+    Prefs {
+        theme: "light",
+        font_size: 18.0,
+        line_height: 1.7,
+        tts_voice: "af_heart",
+        tts_speed: 1.0,
+        translation_abbr: "KJV",
+        book_index: 0,
+        chapter_index: 0,
+        parallel_mode: "translations",
+        secondary_abbr: Option.Some("NKJV"),
+        secondary_book_index: 0,
+        secondary_chapter_index: 1,
+        compare_selected_abbrs: Option.None,
+    }
+}
+
+priv fn bounded_f64(value: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(value) && value >= lo && value <= hi { value } else { fallback }
+}
+
+priv fn index_or(value: i64, fallback: i64) -> i64 {
+    if value >= 0 && value <= MAX_INDEX { value } else { fallback }
+}
+
+priv fn non_empty_or(value: str, fallback: str) -> str {
+    if value.is_empty() { fallback.clone() } else { value.clone() }
+}
+
+priv fn theme_or(value: str) -> str {
+    if value == "light" || value == "sepia" || value == "dark" { value.clone() } else { "light" }
+}
+
+priv fn parallel_mode_or(value: str) -> str {
+    if value == "translations" || value == "chapters" { value.clone() } else { "translations" }
+}
+
+/// A copy of prefs with every field inside its accepted range. Invalid
+/// in-memory values fall back to that field's default; valid fields are
+/// kept as they are. save() always writes the normalized form.
+pub fn normalize(p: Prefs) -> Prefs {
+    let d: Prefs = Prefs.defaults()
+    let secondary: Option<str> = match p.secondary_abbr {
+        .Some(abbr) => if abbr.is_empty() { .None } else { .Some(abbr.clone()) },
+        .None => .None,
+    }
+    Prefs {
+        theme: theme_or(p.theme),
+        font_size: bounded_f64(p.font_size, FONT_SIZE_MIN, FONT_SIZE_MAX, d.font_size),
+        line_height: bounded_f64(p.line_height, LINE_HEIGHT_MIN, LINE_HEIGHT_MAX, d.line_height),
+        tts_voice: non_empty_or(p.tts_voice, d.tts_voice),
+        tts_speed: bounded_f64(p.tts_speed, TTS_SPEED_MIN, TTS_SPEED_MAX, d.tts_speed),
+        translation_abbr: non_empty_or(p.translation_abbr, d.translation_abbr),
+        book_index: index_or(p.book_index, d.book_index),
+        chapter_index: index_or(p.chapter_index, d.chapter_index),
+        parallel_mode: parallel_mode_or(p.parallel_mode),
+        secondary_abbr: secondary,
+        secondary_book_index: index_or(p.secondary_book_index, d.secondary_book_index),
+        secondary_chapter_index: index_or(p.secondary_chapter_index, d.secondary_chapter_index),
+        compare_selected_abbrs: clean_compare(p.compare_selected_abbrs),
+    }
+}
+
+priv fn clean_compare(value: Option<Vec<str>>) -> Option<Vec<str>> {
+    match value {
+        .Some(list) => {
+            let out: Vec<str> = []
+            let n: u64 = list.len()
+            let i: u64 = 0
+            while i < n {
+                match list.get_cloned(i) {
+                    .Some(abbr) => if !abbr.is_empty() { out.push(abbr) },
+                    .None => {},
+                }
+                i = i + 1
+            }
+            if out.is_empty() { .None } else { .Some(out) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn config_base() -> str needs { std.sys.Env } {
+    match env_non_empty("XDG_CONFIG_HOME") {
+        .Some(xdg) => return xdg,
+        .None => {},
+    }
+    match env_non_empty("HOME") {
+        .Some(home) => std.path.join(home, ".config"),
+        .None => "",
+    }
+}
+
+/// The Blood settings path: BIBLE_BLOOD_CONFIG when set and non-empty (the
+/// test override), else XDG_CONFIG_HOME/bible-app-blood/settings.json, else
+/// HOME/.config/bible-app-blood/settings.json, else a cwd-relative fallback.
+pub fn path() -> str needs { std.sys.Env } {
+    match env_non_empty("BIBLE_BLOOD_CONFIG") {
+        .Some(p) => return p,
+        .None => {},
+    }
+    let base: str = config_base()
+    if base.is_empty() {
+        return "bible-app-blood/settings.json"
+    }
+    std.path.join(base, "bible-app-blood/settings.json")
+}
+
+/// The baseline settings files first-start import may read, in order: the
+/// Wails path (config base + bible-app/settings.json), then the Electron
+/// packaged userData path (config base + Bible App/settings.json). Empty
+/// when neither XDG_CONFIG_HOME nor HOME is set.
+pub fn legacy_paths() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let base: str = config_base()
+    if !base.is_empty() {
+        out.push(std.path.join(base, "bible-app/settings.json"))
+        out.push(std.path.join(base, "Bible App/settings.json"))
+    }
+    out
+}
+
+priv fn is_legacy_path(p: str) -> bool {
+    p == "bible-app/settings.json"
+        || p.ends_with("/bible-app/settings.json")
+        || p == "Bible App/settings.json"
+        || p.ends_with("/Bible App/settings.json")
+}
+
+priv fn exists_or_io(p: str) -> bool needs { std.sys.Fs } fails { Error } {
+    match (try std.sys.Fs.exists(p)) {
+        .Ok(found) => found,
+        .Err(e) => fail .Io { error: e },
+    }
+}
+
+priv fn read_settings_text(p: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(p)? } catch {
+        std.Malformed { .. } => fail .Corrupt { path: p.clone(), detail: "the file is not valid UTF-8" },
+        e => fail .Io { error: e },
+    }
+}
+
+priv fn field_value(root: std.json.Value, key: str) -> Option<std.json.Value> {
+    match root.get_view(key) {
+        .Some(item) => .Some(item.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn str_field(root: std.json.Value, key: str) -> Option<str> {
+    match field_value(root, key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn f64_field(root: std.json.Value, key: str) -> Option<f64> {
+    match field_value(root, key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn i64_field(root: std.json.Value, key: str) -> Option<i64> {
+    match field_value(root, key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn compare_field(root: std.json.Value) -> Option<Vec<str>> {
+    match field_value(root, "compareSelectedAbbrs") {
+        .Some(v) => match v {
+            .List { items } => {
+                let out: Vec<str> = []
+                let n: u64 = items.len()
+                let i: u64 = 0
+                while i < n {
+                    match items.get(i) {
+                        .Str { value } => if !value.is_empty() { out.push(value.clone()) },
+                        _ => {},
+                    }
+                    i = i + 1
+                }
+                if out.is_empty() { .None } else { .Some(out) }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn prefs_from_value(root: std.json.Value, source: str) -> Prefs fails { Error } {
+    match root {
+        .Object { .. } => {},
+        _ => fail .Corrupt { path: source.clone(), detail: "the top level must be a JSON object" },
+    }
+    let d: Prefs = Prefs.defaults()
+    Prefs {
+        theme: match str_field(root, "theme") {
+            .Some(s) => theme_or(s),
+            .None => d.theme.clone(),
+        },
+        font_size: match f64_field(root, "fontSize") {
+            .Some(n) => bounded_f64(n, FONT_SIZE_MIN, FONT_SIZE_MAX, d.font_size),
+            .None => d.font_size,
+        },
+        line_height: match f64_field(root, "lineHeight") {
+            .Some(n) => bounded_f64(n, LINE_HEIGHT_MIN, LINE_HEIGHT_MAX, d.line_height),
+            .None => d.line_height,
+        },
+        tts_voice: match str_field(root, "ttsVoice") {
+            .Some(s) => non_empty_or(s, d.tts_voice),
+            .None => d.tts_voice.clone(),
+        },
+        tts_speed: match f64_field(root, "ttsSpeed") {
+            .Some(n) => bounded_f64(n, TTS_SPEED_MIN, TTS_SPEED_MAX, d.tts_speed),
+            .None => d.tts_speed,
+        },
+        translation_abbr: match str_field(root, "translationAbbr") {
+            .Some(s) => non_empty_or(s, d.translation_abbr),
+            .None => d.translation_abbr.clone(),
+        },
+        book_index: match i64_field(root, "bookIndex") {
+            .Some(n) => index_or(n, d.book_index),
+            .None => d.book_index,
+        },
+        chapter_index: match i64_field(root, "chapterIndex") {
+            .Some(n) => index_or(n, d.chapter_index),
+            .None => d.chapter_index,
+        },
+        parallel_mode: match str_field(root, "parallelMode") {
+            .Some(s) => parallel_mode_or(s),
+            .None => d.parallel_mode.clone(),
+        },
+        secondary_abbr: match field_value(root, "secondaryAbbr") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+                .None => .None,
+            },
+            .None => d.secondary_abbr.clone(),
+        },
+        secondary_book_index: match i64_field(root, "secondaryBookIndex") {
+            .Some(n) => index_or(n, d.secondary_book_index),
+            .None => d.secondary_book_index,
+        },
+        secondary_chapter_index: match i64_field(root, "secondaryChapterIndex") {
+            .Some(n) => index_or(n, d.secondary_chapter_index),
+            .None => d.secondary_chapter_index,
+        },
+        compare_selected_abbrs: compare_field(root),
+    }
+}
+
+priv fn prefs_from_text(text: str, source: str) -> Prefs fails { Error } {
+    let root: std.json.Value = match (try std.json.decode<std.json.Value>(text)) {
+        .Ok(v) => v,
+        .Err(bad) => fail .Corrupt { path: source.clone(), detail: bad.format_in(text) },
+    }
+    prefs_from_value(root, source)?
+}
+
+/// Reads the settings file at p. A missing file loads as defaults. A file
+/// that exists but is not a JSON object, or is not valid UTF-8, fails with
+/// Corrupt and is left exactly as it was. Inside a valid object each field
+/// is validated on its own: a missing, mistyped, or out of range field
+/// falls back to its default while the valid fields are kept. JSON null
+/// for secondaryAbbr loads as None and for compareSelectedAbbrs as None
+/// (show all), matching the original hydration.
+pub fn load(p: str) -> Prefs needs { std.sys.Fs } fails { Error } {
+    if p.is_empty() {
+        fail .InvalidPath { path: p.clone() }
+    }
+    if !exists_or_io(p)? {
+        return Prefs.defaults()
+    }
+    let text: str = read_settings_text(p)?
+    prefs_from_text(text, p)?
+}
+
+/// First-start load for the app entry point. When the Blood settings file
+/// at own_path exists it wins and legacy files are not consulted. When it
+/// does not exist, the first existing candidate in legacy_candidates is
+/// read (never written) and its values are returned for migration; the
+/// caller persists them with save() under own_path. A corrupt own or
+/// legacy file fails with Corrupt and is left unchanged. When nothing
+/// exists the defaults load.
+pub fn load_or_import_from(own_path: str, legacy_candidates: [str]) -> Prefs needs { std.sys.Fs } fails { Error } {
+    if own_path.is_empty() {
+        fail .InvalidPath { path: own_path.clone() }
+    }
+    if is_legacy_path(own_path) {
+        fail .ProtectedPath { path: own_path.clone() }
+    }
+    if exists_or_io(own_path)? {
+        return load(own_path)?
+    }
+    for cand in legacy_candidates {
+        if exists_or_io(cand)? {
+            return load(cand)?
+        }
+    }
+    Prefs.defaults()
+}
+
+/// load_or_import_from with the baseline candidates from legacy_paths().
+pub fn load_or_import(own_path: str) -> Prefs needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    load_or_import_from(own_path, legacy_paths())?
+}
+
+priv fn ensure_parent(p: str) -> () needs { std.sys.Fs } fails { Error } {
+    let parent: str = match (try std.path.parent(p)) {
+        .Ok(v) => v,
+        .Err(std.NotFound { .. }) => return (),
+    }
+    if parent.is_empty() {
+        return ()
+    }
+    match (try std.sys.Fs.make_dir_all(parent)) {
+        .Ok(()) => (),
+        .Err(e) => fail .Io { error: e },
+    }
+}
+
+/// Writes prefs to p as pretty JSON with camelCase keys, atomically and
+/// durably: the bytes go to an exclusive sibling temp file, are flushed,
+/// and are renamed over p, so a failed save leaves any existing valid
+/// settings file intact. Missing parent directories are created. The
+/// values are normalized first, so out of range fields are stored as
+/// their defaults. An existing file that does not parse as a settings
+/// object is never overwritten: save fails with Corrupt and the bytes on
+/// disk stay put. Paths naming a baseline Electron or Wails settings
+/// file fail with ProtectedPath. Nothing outside p is touched.
+pub fn save(p: str, prefs: Prefs) needs { std.sys.Fs } fails { Error } {
+    if p.is_empty() {
+        fail .InvalidPath { path: p.clone() }
+    }
+    if is_legacy_path(p) {
+        fail .ProtectedPath { path: p.clone() }
+    }
+    if exists_or_io(p)? {
+        let existing: str = read_settings_text(p)?
+        let _ = prefs_from_text(existing, p)?
+    }
+    let text: str = std.json.encode_pretty(normalize(prefs))
+    text.push("\n")
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    ensure_parent(p)?
+    match (try std.sys.Fs.write_durable(p, bytes, std.os.SyncMode.Stable)) {
+        .Ok(()) => (),
+        .Err(e) => fail .Io { error: e },
+    }
+}

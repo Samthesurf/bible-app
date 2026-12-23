@@ -1,0 +1,129 @@
+namespace bibleapp
+
+fn reader_shell(s: State, mut sh: ui.app.Shell<u64, bibleapp.view.Msg>) {
+    let color = if s.model.theme == bibleapp.view.Theme.Dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    sh.window_with(0u64, "Bible App", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 860.0 }, min: .Some(ui.app.Size { w: 720.0, h: 560.0 }) },
+        theme: color,
+        capacity: 4096u64,
+    })
+    // Resize rebuilds the view tree as well as relaying out the previous frame.
+    sh.on_change { _ => .WindowChanged }
+    if s.model.compare_open && s.model.compare_loading {
+        sh.every("compare", std.time.Duration { ns: 8_000_000 }, .CompareStep)
+    }
+    if s.model.speaking { sh.every("audio", std.time.Duration { ns: 65_000_000 }, .AudioTick) }
+    if !s.audio_probed { sh.every("audio-probe", std.time.Duration { ns: 125_000_000 }, .AudioProbe) }
+}
+
+fn close_player(move player: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move player is .Some(c) { c.abort() }
+}
+
+fn set_player(mut player: Option<std.sys.IoChild>, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    close_player(move std.mem.replace(mut player, move next))
+}
+
+fn audio_feedback(mut s: State, p: bibleapp.platform.AudioProgress) {
+    let showing = picked_chapter(s, s.audio_column)
+    let same = if showing is .Some(c) {
+        c.translation_abbr == s.audio_abbr && c.book_name == s.audio_book && c.chapter_number == s.audio_chapter
+    } else { false }
+    if p.source != "none" && !p.source.is_empty() { s.model.tts_cache_source = p.source.clone() }
+    if p.status == "playing" && same && s.model.playback != bibleapp.view.Playback.Selection {
+        let index = s.audio_start + p.index
+        if s.audio_column == bibleapp.view.Column.Secondary { s.model.playing_secondary_verse = .Some(index) }
+        else { s.model.playing_verse = .Some(index) }
+    }
+    if p.status == "error" && !p.message.is_empty() { s.model.status = p.message.clone() }
+}
+
+fn run(mut s: State) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let r = ui.app.Runner.open<u64, bibleapp.view.Msg>()
+    defer r.close()
+    let serif = std.path.join(s.assets_dir, "fonts/merriweather-v33-latin-regular.woff2")
+    let sans = std.path.join(s.assets_dir, "fonts/inter-v20-latin-regular.woff2")
+    r.font(bibleapp.view.SERIF_FACE, if std.sys.Fs.exists(serif) ?? false { serif } else { "DejaVu Serif" })
+    if std.sys.Fs.exists(sans) ?? false { r.font(ui.FACE_REGULAR, sans) }
+    let logo = std.sys.Fs.read(std.path.join(s.assets_dir, "logo.rgba")) catch { std.sys.IoError { .. } => [] }
+    let temp_dir = ""
+    defer bibleapp.platform.clean_run_dir(temp_dir)
+    let player: Option<std.sys.IoChild> = .None
+    defer close_player(move player)
+    let logo_ready = logo.len() != 65_536u64
+    while r.next(mut s, reader_shell,
+        |_id, st, mut v| { bibleapp.view.draw(st.model, mut v) },
+        |mut st, move action, mut cmds| { update(mut st, move action, mut cmds) }
+    ) {
+        if r.open_error_count() > 0u64 && r.open_count() == 0u64 { return 2u8 }
+        if !logo_ready && r.open_count() > 0u64 {
+            let image = ui.ImageId.none()
+            let _ = r.with_window(0u64, |mut sh| { image = sh.upload_image(logo.view_of(), 128u64, 128u64) })
+            if !image.is_none() { s.model.logo_image = .Some(image); r.invalidate(0u64) }
+            logo_ready = true
+        }
+        if !s.audio_probed && r.open_count() > 0u64 {
+            let info = bibleapp.platform.audio_info(s.assets_dir)
+            s.audio_probed = true
+            s.model.tts_available = info.available
+            s.model.tts_cache_count = info.cached
+            r.invalidate(0u64)
+        }
+        if s.pending_text_hit.take() is .Some(hit) {
+            apply_text_hit(mut s, hit, r.window_handle(0u64))
+            r.invalidate(0u64)
+        }
+        if s.copy_text.take() is .Some(copied) {
+            let ok = false
+            let _ = r.with_window(0u64, |mut sh| { ok = sh.clipboard_write(copied) })
+            s.model.status = if ok { "Verse copied." } else { "Could not write to the clipboard." }
+            r.invalidate(0u64)
+        }
+        if s.stop_audio {
+            s.stop_audio = false
+            set_player(mut player, .None)
+            r.invalidate(0u64)
+        }
+        if s.audio_job.take() is .Some(job) {
+            set_player(mut player, .None)
+            if temp_dir.is_empty() { temp_dir = bibleapp.platform.private_run_dir() ?? "" }
+            if temp_dir.is_empty() {
+                s.model.status = "Could not create a private audio folder."
+                reset_audio(mut s)
+            } else {
+                match (try bibleapp.platform.audio_start(s.assets_dir, temp_dir, job)) {
+                    .Ok(child) => { set_player(mut player, .Some(move child)) },
+                    .Err(_) => { s.model.status = "Could not start the Kokoro audio worker."; reset_audio(mut s) },
+                }
+            }
+            r.invalidate(0u64)
+        }
+        let active = player.take()
+        if move active is .Some(p) {
+            let a = bibleapp.platform.audio_progress(temp_dir)
+            audio_feedback(mut s, a)
+            let ended: Option<std.sys.Exit> = p.try_wait() ?? .None
+            if ended is .Some(_) {
+                let _ = try p.close_exit()
+                if a.status != "done" && a.status != "stopped" && a.message.is_empty() {
+                    s.model.status = "Audio worker stopped before finishing."
+                }
+                reset_audio(mut s)
+                let info = bibleapp.platform.audio_info(s.assets_dir)
+                s.model.tts_cache_count = info.cached
+            } else { set_player(mut player, .Some(move p)) }
+            r.invalidate(0u64)
+        }
+    }
+    if r.open_error_count() > 0u64 { 2u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = bibleapp.platform.data_dir()
+        let prefs_path = bibleapp.prefs.path()
+        let assets = bibleapp.platform.assets()
+        let s = initialize(dir, prefs_path, assets)
+        run(mut s)
+    }
+}

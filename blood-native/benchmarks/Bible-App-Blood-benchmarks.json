@@ -1,0 +1,279 @@
+{
+  "idle_seconds_after_ready": 5.0,
+  "sizes": {
+    "electron": {
+      "executable_bytes": 196791512,
+      "executable_sha256": "3876d913091ea713f45bffe9aaa08e9bcd62d8ba20975d686125604bd3f4dc71",
+      "runtime_bytes_excluding_corpus": 300696345,
+      "runtime_files": 84,
+      "download_bytes": 183162069
+    },
+    "wails": {
+      "executable_bytes": 10977832,
+      "executable_sha256": "e82863f7cd74d7edd5febc811b97d573828d453276784c8cd5277ff5433451cf",
+      "runtime_bytes_excluding_corpus": 10980273,
+      "runtime_files": 2,
+      "download_bytes": null
+    },
+    "blood": {
+      "executable_bytes": 2328208,
+      "executable_sha256": "8ef45090fd5026f716525e2e26588615f0018dec7814c29c530b3b9f17e15e8e",
+      "runtime_bytes_excluding_corpus": 12251390,
+      "runtime_files": 23,
+      "download_bytes": 3656192
+    }
+  },
+  "runs": {
+    "electron": [
+      {
+        "first_verse_ms": 690.46,
+        "next_chapter_ms": 65.26,
+        "rss_bytes": 1081307136,
+        "pss_bytes": 624285696,
+        "processes": 6
+      },
+      {
+        "first_verse_ms": 620.02,
+        "next_chapter_ms": 79.06,
+        "rss_bytes": 1072136192,
+        "pss_bytes": 618664960,
+        "processes": 6
+      },
+      {
+        "first_verse_ms": 598.06,
+        "next_chapter_ms": 109.45,
+        "rss_bytes": 1097076736,
+        "pss_bytes": 644626432,
+        "processes": 6
+      },
+      {
+        "first_verse_ms": 578.54,
+        "next_chapter_ms": 58.74,
+        "rss_bytes": 1088634880,
+        "pss_bytes": 632203264,
+        "processes": 6
+      },
+      {
+        "first_verse_ms": 617.31,
+        "next_chapter_ms": 73.61,
+        "rss_bytes": 1074061312,
+        "pss_bytes": 617676800,
+        "processes": 6
+      },
+      {
+        "first_verse_ms": 651.51,
+        "next_chapter_ms": 74.2,
+        "rss_bytes": 1068498944,
+        "pss_bytes": 615352320,
+        "processes": 6
+      },
+      {
+        "first_verse_ms": 624.94,
+        "next_chapter_ms": 73.84,
+        "rss_bytes": 1073672192,
+        "pss_bytes": 617998336,
+        "processes": 6
+      }
+    ],
+    "wails": [
+      {
+        "first_verse_ms": 1143.38,
+        "next_chapter_ms": 64.67,
+        "rss_bytes": 604409856,
+        "pss_bytes": 394476544,
+        "processes": 3
+      },
+      {
+        "first_verse_ms": 505.25,
+        "next_chapter_ms": 92.8,
+        "rss_bytes": 582815744,
+        "pss_bytes": 371832832,
+        "processes": 3
+      },
+      {
+        "first_verse_ms": 528.77,
+        "next_chapter_ms": 94.28,
+        "rss_bytes": 600236032,
+        "pss_bytes": 389339136,
+        "processes": 3
+      },
+      {
+        "first_verse_ms": 556.36,
+        "next_chapter_ms": 74.71,
+        "rss_bytes": 586780672,
+        "pss_bytes": 375812096,
+        "processes": 3
+      },
+      {
+        "first_verse_ms": 498.17,
+        "next_chapter_ms": 57.45,
+        "rss_bytes": 595509248,
+        "pss_bytes": 384995328,
+        "processes": 3
+      },
+      {
+        "first_verse_ms": 577.97,
+        "next_chapter_ms": 57.89,
+        "rss_bytes": 599941120,
+        "pss_bytes": 389113856,
+        "processes": 3
+      },
+      {
+        "first_verse_ms": 550.23,
+        "next_chapter_ms": 97.76,
+        "rss_bytes": 609566720,
+        "pss_bytes": 398452736,
+        "processes": 3
+      }
+    ],
+    "blood": [
+      {
+        "first_verse_ms": 417.46,
+        "next_chapter_ms": 95.93,
+        "rss_bytes": 214540288,
+        "pss_bytes": 127495168,
+        "processes": 1
+      },
+      {
+        "first_verse_ms": 421.36,
+        "next_chapter_ms": 87.21,
+        "rss_bytes": 216494080,
+        "pss_bytes": 129414144,
+        "processes": 1
+      },
+      {
+        "first_verse_ms": 452.91,
+        "next_chapter_ms": 65.39,
+        "rss_bytes": 214691840,
+        "pss_bytes": 127732736,
+        "processes": 1
+      },
+      {
+        "first_verse_ms": 459.41,
+        "next_chapter_ms": 90.91,
+        "rss_bytes": 216330240,
+        "pss_bytes": 129325056,
+        "processes": 1
+      },
+      {
+        "first_verse_ms": 463.61,
+        "next_chapter_ms": 82.86,
+        "rss_bytes": 214970368,
+        "pss_bytes": 128113664,
+        "processes": 1
+      },
+      {
+        "first_verse_ms": 486.87,
+        "next_chapter_ms": 87.09,
+        "rss_bytes": 215023616,
+        "pss_bytes": 128061440,
+        "processes": 1
+      },
+      {
+        "first_verse_ms": 489.88,
+        "next_chapter_ms": 85.82,
+        "rss_bytes": 214712320,
+        "pss_bytes": 127629312,
+        "processes": 1
+      }
+    ]
+  },
+  "summary": {
+    "electron": {
+      "first_verse_ms": {
+        "median": 620.02,
+        "min": 578.54,
+        "max": 690.46,
+        "p95_nearest_rank": 690.46
+      },
+      "next_chapter_ms": {
+        "median": 73.84,
+        "min": 58.74,
+        "max": 109.45,
+        "p95_nearest_rank": 109.45
+      },
+      "rss_bytes": {
+        "median": 1074061312,
+        "min": 1068498944,
+        "max": 1097076736,
+        "p95_nearest_rank": 1097076736
+      },
+      "pss_bytes": {
+        "median": 618664960,
+        "min": 615352320,
+        "max": 644626432,
+        "p95_nearest_rank": 644626432
+      },
+      "processes": {
+        "median": 6,
+        "min": 6,
+        "max": 6,
+        "p95_nearest_rank": 6
+      }
+    },
+    "wails": {
+      "first_verse_ms": {
+        "median": 550.23,
+        "min": 498.17,
+        "max": 1143.38,
+        "p95_nearest_rank": 1143.38
+      },
+      "next_chapter_ms": {
+        "median": 74.71,
+        "min": 57.45,
+        "max": 97.76,
+        "p95_nearest_rank": 97.76
+      },
+      "rss_bytes": {
+        "median": 599941120,
+        "min": 582815744,
+        "max": 609566720,
+        "p95_nearest_rank": 609566720
+      },
+      "pss_bytes": {
+        "median": 389113856,
+        "min": 371832832,
+        "max": 398452736,
+        "p95_nearest_rank": 398452736
+      },
+      "processes": {
+        "median": 3,
+        "min": 3,
+        "max": 3,
+        "p95_nearest_rank": 3
+      }
+    },
+    "blood": {
+      "first_verse_ms": {
+        "median": 459.41,
+        "min": 417.46,
+        "max": 489.88,
+        "p95_nearest_rank": 489.88
+      },
+      "next_chapter_ms": {
+        "median": 87.09,
+        "min": 65.39,
+        "max": 95.93,
+        "p95_nearest_rank": 95.93
+      },
+      "rss_bytes": {
+        "median": 214970368,
+        "min": 214540288,
+        "max": 216494080,
+        "p95_nearest_rank": 216494080
+      },
+      "pss_bytes": {
+        "median": 128061440,
+        "min": 127495168,
+        "max": 129414144,
+        "p95_nearest_rank": 129414144
+      },
+      "processes": {
+        "median": 1,
+        "min": 1,
+        "max": 1,
+        "p95_nearest_rank": 1
+      }
+    }
+  }
+}

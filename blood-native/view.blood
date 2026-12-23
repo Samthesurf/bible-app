@@ -1,0 +1,1906 @@
+/// Native Blood presentation for the Bible reader (`bibleapp.view`).
+///
+/// `draw` is a pure function of `Model`: it emits `Msg` values and never
+/// touches the corpus, storage, audio, or the clipboard. The controller
+/// lane owns those effects and feeds results back through a new `Model`.
+/// `apply_ui` folds the presentation-local messages (panel toggles, picker
+/// highlights, text filters, verse range selection, compare selection,
+/// text settings) into the model so the controller only handles the
+/// domain messages listed on `Msg` sections below. Call it from the
+/// controller `on` for every message it does not handle itself.
+///
+/// Controller duties that this view deliberately does not perform:
+/// - Register a serif family at `SERIF_FACE` (`ui.FACE_USER`) on the
+///   window before the first frame, or verses fall back to the UI sans.
+/// - Decode the app logo and upload it with `Window.upload_image`, then
+///   set `Model.logo_image`. The toolkit has no PNG decoder.
+/// - Persist `theme`, `font_size`, `line_height`, `tts_voice` and
+///   `tts_speed` on the setting messages, and drive TTS playback.
+/// - Flush `CopyVerse` requests with `Window.clipboard_write`. A pure
+///   `on` cannot call it; the runner loop must retain the request and
+///   write it with a live window handle.
+namespace bibleapp.view
+
+/// Face slot the controller registers a serif family on (see file doc).
+pub const SERIF_FACE: u8 = ui.FACE_USER
+
+/// Reading themes. Palette values mirror the React `App.css` tokens, with
+/// the accent moved to the brown and gold brand family used by the logo
+/// (deep brown `#502C13`, gold `#FBC745`) instead of the web indigo.
+@derive(Copy, Eq, Show)
+pub enum Theme { Light, Sepia, Dark }
+
+/// Single chapter, or two parallel columns.
+@derive(Copy, Eq, Show)
+pub enum ViewMode { Single, Translations, Chapters }
+
+/// Which parallel column a verse action came from.
+@derive(Copy, Eq, Show)
+pub enum Column { Primary, Secondary }
+
+/// The mutually exclusive toolbar and sheet popovers.
+@derive(Copy, Eq, Show)
+pub enum Panel { None, BookChapter, Version, Settings, SecondaryVersions, SecondaryChapter, ComparePicker }
+
+/// Playback activity supplied by the controller for highlight styling.
+@derive(Copy, Eq, Show)
+pub enum Playback { Idle, Chapter, Verse, Selection }
+
+/// One translation in the version picker and the compare sheet.
+pub struct Translation {
+    pub abbr: str = ""
+    pub name: str = ""
+    pub copyright: str = ""
+    pub books: u64 = 0u64
+    pub chapters: u64 = 0u64
+    pub verses: u64 = 0u64
+}
+
+/// One book in the book and chapter pickers.
+pub struct Book {
+    pub name: str = ""
+    pub chapter_count: u64 = 0u64
+}
+
+/// A loaded chapter for one column. `verses` holds raw corpus text;
+/// `draw` strips cross-reference markers before display.
+pub struct Chapter {
+    pub book_name: str = ""
+    pub chapter_number: u64 = 1u64
+    pub translation_abbr: str = ""
+    pub translation_name: str = ""
+    pub copyright: str = ""
+    pub verses: Vec<str> = []
+}
+
+/// One search hit. Indices are zero-based corpus positions.
+pub struct SearchHit {
+    pub book_index: u64 = 0u64
+    pub chapter_index: u64 = 0u64
+    pub verse_index: u64 = 0u64
+    pub reference: str = ""
+    pub text: str = ""
+}
+
+/// One text-to-speech voice offered in text settings.
+pub struct Voice {
+    pub id: str = ""
+    pub name: str = ""
+    pub group: str = ""
+}
+
+/// One row of the compare sheet. `loaded: false` marks a pending slot.
+pub struct CompareEntry {
+    pub abbr: str = ""
+    pub name: str = ""
+    pub copyright: str = ""
+    pub text: str = ""
+    pub loaded: bool = true
+}
+
+/// Everything `draw` needs to paint one frame. All fields are public and
+/// carry the React app defaults, so `Model {}` is a valid first frame.
+pub struct Model {
+    pub translation_abbr: str = "KJV"
+    pub book_index: u64 = 0u64
+    pub chapter_index: u64 = 0u64
+    pub catalog: Vec<Translation> = []
+    pub books: Vec<Book> = []
+    pub chapter: Option<Chapter> = Option.None
+    pub secondary_chapter: Option<Chapter> = Option.None
+    pub mode: ViewMode = ViewMode.Single
+    pub scroll_generation: u64 = 0u64
+    pub secondary_abbr: str = "NKJV"
+    pub secondary_book_index: u64 = 0u64
+    pub secondary_chapter_index: u64 = 1u64
+    pub theme: Theme = Theme.Light
+    pub font_size: f32 = 18.0
+    pub line_height: f32 = 1.7
+    pub tts_available: bool = false
+    pub tts_voice: str = "af_heart"
+    pub tts_speed: f32 = 1.0
+    pub voices: Vec<Voice> = []
+    pub tts_cache_count: u64 = 0u64
+    pub tts_cache_source: str = ""
+    pub playback: Playback = Playback.Idle
+    pub speaking: bool = false
+    pub playing_verse: Option<u64> = Option.None
+    pub playing_secondary_verse: Option<u64> = Option.None
+    pub sel_start: Option<u64> = Option.None
+    pub sel_end: Option<u64> = Option.None
+    pub sel_secondary: bool = false
+    pub text_selection: Option<TextSelection> = .None
+    pub search_query: str = ""
+    pub search_hits: Vec<SearchHit> = []
+    pub search_open: bool = false
+    pub search_searching: bool = false
+    pub search_active: Option<u64> = Option.None
+    pub version_filter: str = ""
+    pub compare_filter: str = ""
+    pub compare_selected: Option<Vec<str>> = Option.None
+    pub compare_open: bool = false
+    pub compare_reference: str = ""
+    pub compare_current_abbr: str = ""
+    pub compare_entries: Vec<CompareEntry> = []
+    pub compare_loading: bool = false
+    pub open_panel: Panel = Panel.None
+    pub picker_book: u64 = 0u64
+    pub secondary_picker_book: u64 = 0u64
+    pub active_tab: str = "bible"
+    pub loading: bool = false
+    pub error: str = ""
+    pub status: str = ""
+    pub logo_image: Option<ui.ImageId> = Option.None
+}
+
+/// Every action the view can emit. `apply_ui` handles the
+/// presentation-local variants; the rest are domain requests for the
+/// controller: chapter and translation navigation, search execution and
+/// submission, compare loading, playback, and clipboard writes.
+@derive(Eq)
+pub enum Msg {
+    PrevChapter
+    NextChapter
+    SecondaryPrevChapter
+    SecondaryNextChapter
+    Navigate { book: u64, chapter: u64 }
+    SecondaryNavigate { book: u64, chapter: u64 }
+    SelectTranslation { abbr: str }
+    SelectSecondaryTranslation { abbr: str }
+    TabPressed { tab: str }
+    ProfilePressed
+    SearchChanged { query: str }
+    SearchMove { delta: i64 }
+    SearchSubmit
+    SearchHitPressed { index: u64 }
+    VersionFilterChanged { filter: str }
+    CompareFilterChanged { filter: str }
+    OpenCompare { column: Column, verse: u64 }
+    CloseCompare
+    ToggleCompareAbbr { abbr: str }
+    CompareShowAll
+    CompareClear
+    PlayChapter
+    StopPlayback
+    PlayVerse { column: Column, verse: u64 }
+    PlaySelectionRange { column: Column, start: u64, end: u64 }
+    ToggleVerseSelect { column: Column, verse: u64 }
+    ClearSelection
+    CopyVerse { column: Column, verse: u64 }
+    TogglePanel { panel: Panel }
+    ClosePanels
+    EscapePressed
+    ModeChanged { mode: ViewMode }
+    PickerBookHighlighted { book: u64 }
+    SecondaryPickerBookHighlighted { book: u64 }
+    SetTheme { theme: Theme }
+    SetFontSize { value: f32 }
+    SetLineHeight { value: f32 }
+    SetVoice { id: str }
+    SetTtsSpeed { value: f32 }
+    SearchReady { epoch: u64 }
+    CompareStep
+    AudioTick
+    AudioProbe
+    WindowChanged
+    TextPointer { target: TextHit }
+    ClearTextSelection
+    CopyTextSelection
+    PlayTextSelection
+}
+
+@derive(Copy, Eq)
+pub enum TextPhase { Down, Drag, Up }
+
+@derive(Copy, Eq)
+pub struct TextHit {
+    pub column: Column
+    pub verse: u64
+    pub phase: TextPhase
+    pub line: VerseLine
+    pub x: f32
+}
+
+@derive(Copy, Eq)
+pub struct TextSelection {
+    pub column: Column
+    pub verse: u64
+    pub anchor: u64
+    pub caret: u64
+    pub ready: bool = false
+}
+
+pub fn TextSelection.start(s: TextSelection) -> u64 { std.num.min(s.anchor, s.caret) }
+pub fn TextSelection.end(s: TextSelection) -> u64 { std.num.max(s.anchor, s.caret) }
+
+pub const FONT_SIZE_MIN: f32 = 14.0
+pub const FONT_SIZE_MAX: f32 = 28.0
+pub const LINE_HEIGHT_MIN: f32 = 1.4
+pub const LINE_HEIGHT_MAX: f32 = 2.2
+pub const TTS_SPEED_MIN: f32 = 0.5
+pub const TTS_SPEED_MAX: f32 = 2.0
+
+priv struct Palette {
+    bg: ui.Color
+    surface: ui.Color
+    hover: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    verse_num: ui.Color
+    border: ui.Color
+    accent: ui.Color
+    accent_soft: ui.Color
+    on_accent: ui.Color
+    gold: ui.Color
+    overlay: ui.Color
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+
+priv fn palette(theme: Theme) -> Palette {
+    match theme {
+        Theme.Sepia => Palette {
+            bg: rgb(245u8, 240u8, 232u8)
+            surface: rgb(250u8, 246u8, 238u8)
+            hover: rgb(239u8, 233u8, 220u8)
+            text: rgb(61u8, 52u8, 38u8)
+            muted: rgb(125u8, 113u8, 98u8)
+            verse_num: rgb(168u8, 159u8, 142u8)
+            border: rgb(217u8, 208u8, 187u8)
+            accent: rgb(138u8, 109u8, 59u8)
+            accent_soft: rgb(240u8, 232u8, 216u8)
+            on_accent: rgb(255u8, 255u8, 255u8)
+            gold: rgb(201u8, 150u8, 46u8)
+            overlay: ui.Color.srgb(61u8, 52u8, 38u8, 0.35)
+        }
+        Theme.Dark => Palette {
+            bg: rgb(18u8, 18u8, 18u8)
+            surface: rgb(30u8, 30u8, 30u8)
+            hover: rgb(42u8, 42u8, 44u8)
+            text: rgb(228u8, 228u8, 231u8)
+            muted: rgb(156u8, 163u8, 175u8)
+            verse_num: rgb(126u8, 132u8, 143u8)
+            border: rgb(55u8, 55u8, 60u8)
+            accent: rgb(210u8, 164u8, 60u8)
+            accent_soft: rgb(51u8, 42u8, 24u8)
+            on_accent: rgb(24u8, 18u8, 8u8)
+            gold: rgb(251u8, 199u8, 69u8)
+            overlay: ui.Color.srgb(0u8, 0u8, 0u8, 0.6)
+        }
+        Theme.Light => Palette {
+            bg: rgb(252u8, 252u8, 252u8)
+            surface: rgb(255u8, 255u8, 255u8)
+            hover: rgb(244u8, 244u8, 245u8)
+            text: rgb(51u8, 51u8, 51u8)
+            muted: rgb(107u8, 114u8, 128u8)
+            verse_num: rgb(139u8, 147u8, 161u8)
+            border: rgb(229u8, 231u8, 235u8)
+            accent: rgb(122u8, 90u8, 46u8)
+            accent_soft: rgb(243u8, 234u8, 216u8)
+            on_accent: rgb(255u8, 255u8, 255u8)
+            gold: rgb(201u8, 150u8, 46u8)
+            overlay: ui.Color.srgb(40u8, 30u8, 16u8, 0.32)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v > lo) { return lo }
+    if v > hi { hi } else { v }
+}
+
+pub fn clamped_font_size(m: Model) -> f32 { clamp_f(m.font_size, FONT_SIZE_MIN, FONT_SIZE_MAX) }
+
+pub fn clamped_line_height(m: Model) -> f32 { clamp_f(m.line_height, LINE_HEIGHT_MIN, LINE_HEIGHT_MAX) }
+
+pub fn clamped_tts_speed(m: Model) -> f32 { clamp_f(m.tts_speed, TTS_SPEED_MIN, TTS_SPEED_MAX) }
+
+/// Strip cross-reference markers (`[a]` to `[aa]`) and collapse whitespace,
+/// mirroring the React `cleanVerseText` display rule. Byte-wise copying
+/// keeps multi-byte UTF-8 intact.
+pub fn clean_verse_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    let last_space = true
+    while i < n {
+        let b = s.byte(i)
+        let marker = b == 91u8 && i + 2u64 < n && s.byte(i + 1u64) >= 97u8 && s.byte(i + 1u64) <= 122u8 && (s.byte(i + 2u64) == 93u8 || (i + 3u64 < n && s.byte(i + 2u64) >= 97u8 && s.byte(i + 2u64) <= 122u8 && s.byte(i + 3u64) == 93u8))
+        if marker {
+            if s.byte(i + 2u64) == 93u8 { i += 3u64 } else { i += 4u64 }
+            continue
+        }
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if !last_space { out.push_byte(32u8) }
+            last_space = true
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        last_space = false
+        i += 1u64
+    }
+    let text = out.to_str() catch { Malformed {} => return s.clone() }
+    text.trim().clone()
+}
+
+@derive(Copy, Eq)
+pub struct VerseLine {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy)
+priv struct VerseCtx {
+    font_pt: f32
+    line_pitch: f32
+    text_w: f32
+    row_gap: f32
+    tts: bool
+    speaking: bool
+    playing: Option<u64>
+    sel_active: bool
+    sel_start: Option<u64>
+    sel_end: Option<u64>
+    text_selection: Option<TextSelection>
+}
+
+priv fn verse_ctx(m: Model, column: Column, vw: f32) -> VerseCtx {
+    let fs = clamped_font_size(m)
+    let lh = clamped_line_height(m)
+    let secondary = column == Column.Secondary
+    // Page width minus padding, the verse rail, verse number, and row gaps.
+    // Leave a few points of slack for fractional widths after a resize.
+    let reading_w = vw - 100.0
+    let pad = if vw < 640.0 { 18.0 } else { 40.0 }
+    let parallel_pad = if vw < 640.0 { 16.0 } else { 28.0 }
+    let available = if m.mode == ViewMode.Single {
+        std.num.min(780.0, reading_w) - 2.0 * pad
+    } else if vw < 900.0 {
+        reading_w - 2.0 * parallel_pad
+    } else {
+        (reading_w - 1.0) * 0.5 - 2.0 * parallel_pad
+    }
+    VerseCtx {
+        font_pt: fs
+        line_pitch: fs * lh
+        text_w: std.num.max(120.0, available - 90.0)
+        row_gap: fs * 0.95
+        tts: m.tts_available
+        speaking: m.speaking
+        playing: if secondary { m.playing_secondary_verse } else { m.playing_verse }
+        sel_active: m.sel_start is .Some(_) && m.sel_secondary == secondary
+        sel_start: m.sel_start
+        sel_end: m.sel_end
+        text_selection: m.text_selection
+    }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() catch { Malformed {} => return s.clone() }
+}
+
+priv fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let h = lower_ascii(hay)
+    let n = lower_ascii(needle)
+    try { let _at = h.find(n)?; true } catch { NotFound {} => false }
+}
+
+priv fn fmt_fixed1(v: f32) -> str {
+    let tenths = (v * 10.0 + 0.5).to_u64()
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+priv fn fmt_fixed2(v: f32) -> str {
+    let n = (v * 100.0 + 0.5).to_u64()
+    let fraction = n % 100u64
+    let zero = if fraction < 10u64 { "0" } else { "" }
+    "${n / 100u64}.${zero}${fraction}"
+}
+
+priv fn fmt_whole(v: f32) -> str { "${(v + 0.5).to_u64()}" }
+
+priv fn book_name_at(m: Model, ix: u64) -> str {
+    if ix < m.books.len() {
+        let .Some(b) = m.books.get_view(ix) else { return "" }
+        return b.name.clone()
+    }
+    ""
+}
+
+priv fn at_start(m: Model) -> bool { m.book_index == 0u64 && m.chapter_index == 0u64 }
+
+priv fn at_end(m: Model) -> bool {
+    if m.books.is_empty() { return false }
+    if m.book_index + 1u64 < m.books.len() { return false }
+    if m.book_index < m.books.len() {
+        let .Some(b) = m.books.get_view(m.book_index) else { return false }
+        return m.chapter_index + 1u64 >= b.chapter_count
+    }
+    false
+}
+
+priv fn secondary_at_start(m: Model) -> bool { m.secondary_book_index == 0u64 && m.secondary_chapter_index == 0u64 }
+
+priv fn secondary_at_end(m: Model) -> bool {
+    if m.books.is_empty() { return false }
+    if m.secondary_book_index + 1u64 < m.books.len() { return false }
+    if m.secondary_book_index < m.books.len() {
+        let .Some(b) = m.books.get_view(m.secondary_book_index) else { return false }
+        return m.secondary_chapter_index + 1u64 >= b.chapter_count
+    }
+    false
+}
+
+priv fn compare_visible(m: Model, abbr: str) -> bool {
+    match m.compare_selected {
+        Option.None => true
+        Option.Some(sel) => sel.contains(abbr)
+    }
+}
+
+priv fn compare_count(m: Model) -> u64 {
+    match m.compare_selected {
+        Option.None => m.catalog.len()
+        Option.Some(sel) => sel.len()
+    }
+}
+
+/// Fold one message into the model. Presentation-local variants update
+/// fields here; domain variants return the model unchanged for the
+/// controller to act on. Switching to Chapters mode also applies the
+/// React smart default: the secondary column moves to the next chapter.
+pub fn apply_ui(move m: Model, msg: Msg) -> Model {
+    match msg {
+        Msg.TogglePanel { panel } => {
+            if m.open_panel == panel {
+                m.open_panel = Panel.None
+            } else {
+                m.open_panel = panel
+                if panel == Panel.BookChapter {
+                    if m.picker_book >= m.books.len() { m.picker_book = m.book_index }
+                    if m.books.is_empty() { m.picker_book = 0u64 }
+                }
+                if panel == Panel.SecondaryChapter {
+                    if m.secondary_picker_book >= m.books.len() { m.secondary_picker_book = m.secondary_book_index }
+                    if m.books.is_empty() { m.secondary_picker_book = 0u64 }
+                }
+            }
+        }
+        Msg.ClosePanels => { m.open_panel = Panel.None }
+        Msg.EscapePressed => {
+            m.text_selection = .None
+            if m.compare_open && m.open_panel == Panel.ComparePicker {
+                m.open_panel = Panel.None
+            } else if m.compare_open {
+                m.compare_open = false
+            } else if m.open_panel != Panel.None {
+                m.open_panel = Panel.None
+            } else if m.search_open {
+                m.search_open = false
+            }
+        }
+        Msg.ModeChanged { mode } => {
+            m.mode = mode
+            if mode == ViewMode.Chapters && !m.books.is_empty() {
+                let picked = m.books.get_cloned(m.book_index)
+                match picked {
+                    Option.Some(b) => {
+                        m.secondary_book_index = m.book_index
+                        let last = if b.chapter_count == 0u64 { 0u64 } else { b.chapter_count - 1u64 }
+                        let next = m.chapter_index + 1u64
+                        m.secondary_chapter_index = if next > last { last } else { next }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Msg.PickerBookHighlighted { book } => { m.picker_book = book }
+        Msg.SecondaryPickerBookHighlighted { book } => { m.secondary_picker_book = book }
+        Msg.VersionFilterChanged { filter } => { m.version_filter = filter.clone() }
+        Msg.CompareFilterChanged { filter } => { m.compare_filter = filter.clone() }
+        Msg.SearchChanged { query } => {
+            m.search_query = query.clone()
+            m.search_active = Option.None
+            m.search_open = m.search_query.len() >= 2u64
+        }
+        Msg.SearchMove { delta } => {
+            let n = m.search_hits.len()
+            if n > 0u64 {
+                let cur: i64 = match m.search_active {
+                    Option.Some(ix) => ix.to_i64()
+                    Option.None => if delta < 0i64 { 0i64 } else { -1i64 }
+                }
+                let next = cur + delta
+                let top = n.to_i64() - 1i64
+                while next < 0i64 { next += n.to_i64() }
+                while next > top { next -= n.to_i64() }
+                m.search_active = Option.Some(next.to_u64())
+            }
+        }
+        Msg.ToggleVerseSelect { column, verse } => {
+            let secondary = column == Column.Secondary
+            let had = m.sel_start is .Some(_)
+            let same_column = had && m.sel_secondary == secondary
+            let anchored = same_column && m.sel_start == m.sel_end
+            if anchored && m.sel_start == Option.Some(verse) {
+                m.sel_start = Option.None
+                m.sel_end = Option.None
+            } else if anchored {
+                let a = match m.sel_start { Option.Some(v) => v, Option.None => verse }
+                m.sel_start = Option.Some(if a < verse { a } else { verse })
+                m.sel_end = Option.Some(if a < verse { verse } else { a })
+            } else {
+                m.sel_start = Option.Some(verse)
+                m.sel_end = Option.Some(verse)
+                m.sel_secondary = secondary
+            }
+        }
+        Msg.ClearTextSelection => { m.text_selection = .None }
+        Msg.ClearSelection => {
+            m.text_selection = .None
+            m.sel_start = Option.None
+            m.sel_end = Option.None
+        }
+        Msg.ToggleCompareAbbr { abbr } => {
+            let current = m.compare_selected.clone()
+            let list: Vec<str> = []
+            match current {
+                Option.None => {
+                    for i in 0..m.catalog.len() {
+                        let picked = m.catalog.get_cloned(i)
+                        match picked {
+                            Option.Some(t) => { list.push(t.abbr) }
+                            Option.None => {}
+                        }
+                    }
+                }
+                Option.Some(sel) => {
+                    for a in move sel { list.push(a) }
+                }
+            }
+            if list.contains(abbr) {
+                let kept: Vec<str> = []
+                let rest = list.clone()
+                for a in move rest {
+                    if a != abbr { kept.push(a) }
+                }
+                m.compare_selected = Option.Some(kept)
+            } else {
+                list.push(abbr.clone())
+                m.compare_selected = Option.Some(list)
+            }
+        }
+        Msg.CompareShowAll => { m.compare_selected = Option.None }
+        Msg.CompareClear => { m.compare_selected = Option.Some([]) }
+        Msg.CloseCompare => { m.compare_open = false }
+        Msg.SetTheme { theme } => { m.theme = theme }
+        Msg.SetFontSize { value } => { m.font_size = clamp_f(value, FONT_SIZE_MIN, FONT_SIZE_MAX) }
+        Msg.SetLineHeight { value } => { m.line_height = clamp_f(value, LINE_HEIGHT_MIN, LINE_HEIGHT_MAX) }
+        Msg.SetVoice { id } => { m.tts_voice = id.clone() }
+        Msg.SetTtsSpeed { value } => { m.tts_speed = clamp_f(value, TTS_SPEED_MIN, TTS_SPEED_MAX) }
+        Msg.TabPressed { tab } => { m.active_tab = tab.clone() }
+        Msg.Navigate { .. } => { m.open_panel = Panel.None }
+        Msg.SecondaryNavigate { .. } => { m.open_panel = Panel.None }
+        Msg.SelectTranslation { .. } => { m.open_panel = Panel.None }
+        Msg.SelectSecondaryTranslation { .. } => { m.open_panel = Panel.None }
+        Msg.SearchHitPressed { .. } => {
+            m.search_open = false
+            m.search_query = ""
+        }
+        Msg.SearchSubmit => {
+            m.search_open = false
+            m.search_query = ""
+        }
+        _ => {}
+    }
+    m
+}
+
+priv fn txt(mut v: ui.View<Msg>, key: str, text: str, st: ui.Style) {
+    let id = v.style(st)
+    v.text(key, text, id)
+}
+
+priv fn txt_box(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h: ui.Sizing, st: ui.Style) {
+    let id = v.style(st)
+    v.text_box(key, text, w, h, id)
+}
+
+priv fn divider_h(mut v: ui.View<Msg>, key: str, pal: Palette) {
+    let st = v.style(ui.Style { bg: .Some(pal.border) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+priv fn divider_v(mut v: ui.View<Msg>, key: str, pal: Palette) {
+    let st = v.style(ui.Style { bg: .Some(pal.border) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st })
+}
+
+priv fn field_style(mut v: ui.View<Msg>, pal: Palette, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(pal.surface)
+        hover_bg: .Some(pal.surface)
+        pressed_bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius
+        pad: ui.Insets.xy(12.0, 7.0)
+        color: .Some(pal.text)
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+    })
+}
+
+priv fn pill(mut v: ui.View<Msg>, key: str, label: str, active: bool, pal: Palette, move msg: Msg) {
+    let bg = if active { pal.accent_soft } else { pal.surface }
+    let fg = if active { pal.accent } else { pal.text }
+    let bd = if active { pal.accent } else { pal.border }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(pal.hover)
+        pressed_bg: .Some(pal.accent_soft)
+        border_w: 1.0
+        border: .Some(bd)
+        radius: 999.0
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(14.0, 6.0)
+        color: .Some(fg)
+        font: ui.Font.aligned(14.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 34.0 }, st, move msg)
+}
+
+priv fn chip(mut v: ui.View<Msg>, key: str, label: str, selected: bool, pal: Palette, move msg: Msg) {
+    let bg = if selected { pal.accent } else { pal.surface }
+    let fg = if selected { pal.on_accent } else { pal.muted }
+    let bd = if selected { pal.accent } else { pal.border }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(pal.hover)
+        pressed_bg: .Some(pal.accent_soft)
+        border_w: 1.0
+        border: .Some(bd)
+        radius: 999.0
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(11.0, 4.0)
+        color: .Some(fg)
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+priv fn small_chip(mut v: ui.View<Msg>, key: str, label: str, selected: bool, pal: Palette, move msg: Msg) {
+    let bg = if selected { pal.accent_soft } else { pal.surface }
+    let fg = if selected { pal.accent } else { pal.muted }
+    let bd = if selected { pal.accent } else { pal.border }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(pal.hover)
+        pressed_bg: .Some(pal.accent_soft)
+        border_w: 1.0
+        border: .Some(bd)
+        radius: 999.0
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(9.0, 1.0)
+        color: .Some(fg)
+        font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let chip_w = 20.0 + label.len().to_f32() * 7.0
+    v.button_box(key, label, .Fixed { pt: chip_w }, .Fixed { pt: 22.0 }, st, move msg)
+}
+
+priv fn rail_btn(mut v: ui.View<Msg>, key: str, label: str, accent_fg: bool, pal: Palette, move msg: Msg) {
+    let fg = if accent_fg { pal.accent } else { pal.muted }
+    let st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        hover_bg: .Some(pal.accent)
+        pressed_bg: .Some(pal.accent)
+        hover_color: .Some(pal.on_accent)
+        pressed_color: .Some(pal.on_accent)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 999.0
+        corners: ui.CornerShape.Capsule
+        color: .Some(fg)
+        font: ui.Font.aligned(11.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+    })
+    v.button_box(key, label, .Fixed { pt: 28.0 }, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+priv fn draw_header(mut v: ui.View<Msg>, m: Model, pal: Palette, narrow: bool, very_narrow: bool, vw: f32) {
+    let head_bg = v.style(ui.Style { bg: .Some(pal.surface) })
+    let pad_x = if very_narrow { 14.0 } else { 24.0 }
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, style: head_bg, align: .Center, pad: ui.Insets.xy(pad_x, 0.0), gap: 18.0 }) { mut v =>
+        v.row("logo", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            match m.logo_image {
+                Option.Some(img) => {
+                    if img.is_none() {
+                        draw_logo_box(mut v, pal)
+                    } else {
+                        v.image("logo_img", ui.Size { w: 32.0, h: 32.0 }, img)
+                    }
+                }
+                Option.None => { draw_logo_box(mut v, pal) }
+            }
+            txt_box(mut v, "logo_text", "Bible App", .Fixed { pt: 122.0 }, .Hug, ui.Style {
+                color: .Some(pal.text)
+                font: ui.Font.sized(17.0, ui.FACE_BOLD)
+            })
+        }
+        if !narrow {
+            v.row("tabs", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                header_tab(mut v, "tab_bible", "Bible", m.active_tab == "bible", pal, Msg.TabPressed { tab: "bible" })
+                header_tab(mut v, "tab_plans", "Plans", m.active_tab == "plans", pal, Msg.TabPressed { tab: "plans" })
+            }
+        }
+        v.spacer("flex_l", .Fill, .Fixed { pt: 1.0 })
+        draw_search(mut v, m, pal, vw)
+        v.spacer("flex_r", .Fill, .Fixed { pt: 1.0 })
+        if !very_narrow {
+            pill(mut v, "profile_btn", "Profile", false, pal, Msg.ProfilePressed)
+        }
+    }
+}
+
+priv fn draw_logo_box(mut v: ui.View<Msg>, pal: Palette) {
+    let bg = v.style(ui.Style { bg: .Some(rgb(80u8, 44u8, 19u8)), radius: 8.0 })
+    v.stack("logo_box", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: bg }) { mut v =>
+        txt_box(mut v, "logo_letter", "B", .Fill, .Fill, ui.Style {
+            color: .Some(pal.gold)
+            font: ui.Font.aligned(18.0, SERIF_FACE, ui.TextAlign.Center)
+        })
+    }
+}
+
+priv fn header_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, pal: Palette, move msg: Msg) {
+    let fg = if active { pal.text } else { pal.muted }
+    let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(pal.hover)
+        pressed_bg: .Some(pal.accent_soft)
+        radius: 999.0
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(14.0, 6.0)
+        color: .Some(fg)
+        font: ui.Font.aligned(14.0, face, ui.TextAlign.Center)
+    })
+    v.button_box(key, label, .Fixed { pt: 68.0 }, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+priv fn search_width(vw: f32) -> f32 {
+    let sw = vw * 0.4
+    if sw > 420.0 { sw = 420.0 }
+    if sw < 150.0 { sw = 150.0 }
+    if vw - sw < 230.0 && vw > 340.0 { sw = vw - 230.0 }
+    sw
+}
+
+priv fn draw_search(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+    let sw = search_width(vw)
+    v.stack("search_wrap", ui.Box { w: .Fixed { pt: sw }, h: .Fixed { pt: 40.0 } }) { mut v =>
+        let spec = ui.FieldSpec {
+            w: .Fill
+            h: .Fixed { pt: 40.0 }
+            style: v.style(ui.Style {
+                bg: .Some(pal.surface)
+                hover_bg: .Some(pal.surface)
+                pressed_bg: .Some(pal.surface)
+                border_w: 1.0
+                border: .Some(pal.border)
+                radius: 999.0
+                corners: ui.CornerShape.Capsule
+                pad: ui.Insets { left: 38.0, top: 9.0, right: 14.0, bottom: 0.0 }
+                color: .Some(pal.text)
+                font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+            })
+        }
+        let placeholder = if vw < 640.0 { "Search..." } else { "Search verses, topics, and questions..." }
+        v.field("search_field", placeholder, m.search_query, spec, |move q| Msg.SearchChanged { query: move q })
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.SearchChanged { query: m.search_query.clone() })
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.SearchChanged { query: m.search_query.clone() })
+    }
+}
+
+priv fn draw_toolbar(mut v: ui.View<Msg>, m: Model, pal: Palette, very_narrow: bool) {
+    let bar_bg = v.style(ui.Style { bg: .Some(pal.bg) })
+    let pad_x = if very_narrow { 10.0 } else { 24.0 }
+    let book_label = book_button_label(m)
+    let bar_h: ui.Sizing = if very_narrow { ui.Sizing.Hug } else { ui.Sizing.Fixed { pt: 52.0 } }
+    v.col("toolbar", ui.Box { w: .Fill, h: bar_h, style: bar_bg, justify: .Center, pad: ui.Insets.xy(pad_x, 8.0), gap: 8.0 }) { mut v =>
+        v.row("toolbar_r1", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            pill(mut v, "book_btn", "${book_label} ▾", m.open_panel == Panel.BookChapter, pal, Msg.TogglePanel { panel: Panel.BookChapter })
+            pill(mut v, "version_btn", "${m.translation_abbr} ▾", m.open_panel == Panel.Version, pal, Msg.TogglePanel { panel: Panel.Version })
+            if !very_narrow {
+                chip(mut v, "mode_single", "Single", m.mode == ViewMode.Single, pal, Msg.ModeChanged { mode: ViewMode.Single })
+                chip(mut v, "mode_trans", "Translations", m.mode == ViewMode.Translations, pal, Msg.ModeChanged { mode: ViewMode.Translations })
+                chip(mut v, "mode_chapters", "Chapters", m.mode == ViewMode.Chapters, pal, Msg.ModeChanged { mode: ViewMode.Chapters })
+            }
+            v.spacer("flex", .Fill, .Fixed { pt: 1.0 })
+            if m.tts_available {
+                if m.speaking {
+                    chip(mut v, "tts_btn", "Stop", true, pal, Msg.StopPlayback)
+                } else {
+                    chip(mut v, "tts_btn", "Play chapter", false, pal, Msg.PlayChapter)
+                }
+            } else {
+                let off = v.style(ui.Style {
+                    bg: .Some(pal.surface)
+                    border_w: 1.0
+                    border: .Some(pal.border)
+                    radius: 999.0
+                    corners: ui.CornerShape.Capsule
+                    pad: ui.Insets.xy(11.0, 4.0)
+                    opacity: 0.45
+                    color: .Some(pal.muted)
+                    font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+                })
+                v.row("tts_btn", ui.Box { h: .Fixed { pt: 30.0 }, style: off, align: .Center }) { mut v =>
+                    v.describe(ui.DISABLED, "")
+                    txt_box(mut v, "tts_label", "Play chapter", .Hug, .Hug, ui.Style {
+                        color: .Some(pal.muted)
+                        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+                    })
+                }
+            }
+            pill(mut v, "settings_btn", "AA", m.open_panel == Panel.Settings, pal, Msg.TogglePanel { panel: Panel.Settings })
+        }
+        if very_narrow {
+            v.row("toolbar_r2", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                chip(mut v, "mode_single", "Single", m.mode == ViewMode.Single, pal, Msg.ModeChanged { mode: ViewMode.Single })
+                chip(mut v, "mode_trans", "Translations", m.mode == ViewMode.Translations, pal, Msg.ModeChanged { mode: ViewMode.Translations })
+                chip(mut v, "mode_chapters", "Chapters", m.mode == ViewMode.Chapters, pal, Msg.ModeChanged { mode: ViewMode.Chapters })
+            }
+        }
+    }
+}
+
+priv fn book_button_label(m: Model) -> str {
+    let name = book_name_at(m, m.book_index)
+    if name.is_empty() { "${m.book_index + 1u64}" } else { "${name} ${m.chapter_index + 1u64}" }
+}
+
+priv fn card_style(mut v: ui.View<Msg>, pal: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+        shadow_blur: 18.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.18
+        clip_children: true
+    })
+}
+
+@inline
+priv fn panel_overlay(mut v: ui.View<Msg>, key: str, top: f32, left: f32, width: f32, pal: Palette, below_header: bool, body: |mut ui.View<Msg>| -> ()) {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: !below_header })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapePressed)
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        if below_header {
+            v.col("backdrop_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.spacer("top_spacer", .Fill, .Fixed { pt: top })
+                v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+                v.on_click(Msg.ClosePanels)
+            }
+        } else {
+            v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+            v.on_click(Msg.ClosePanels)
+        }
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top, right: 8.0, bottom: 8.0 } }) { mut v =>
+            v.row("prow", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.col("panel", ui.Box { w: .Fixed { pt: width }, h: .Hug, style: card_style(mut v, pal), gap: 10.0 }) { mut v =>
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn list_row_btn(mut v: ui.View<Msg>, key: str, label: str, selected: bool, pal: Palette, move msg: Msg) {
+    let bg = if selected { pal.accent_soft } else { ui.Color.clear() }
+    let fg = if selected { pal.accent } else { pal.text }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(pal.hover)
+        pressed_bg: .Some(pal.accent_soft)
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 7.0)
+        color: .Some(fg)
+        font: ui.Font.aligned(13.5, ui.FACE_REGULAR, ui.TextAlign.Left)
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 34.0 }, st, move msg)
+}
+
+priv fn chapter_chips(mut v: ui.View<Msg>, m: Model, pal: Palette, book: u64, current_book: u64, current_chapter: u64, secondary: bool) {
+    let count: u64 = 0u64
+    if book < m.books.len() {
+        let .Some(b) = m.books.get_view(book) else { return }
+        count = b.chapter_count
+    }
+    let r: u64 = 0u64
+    while r < count {
+        let row_key = if secondary { "sec_ch_row$r" } else { "ch_row$r" }
+        v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+            let c: u64 = r
+            while c < count && c < r + 8u64 {
+                let is_current = book == current_book && c == current_chapter
+                let bg = if is_current { pal.accent } else { pal.surface }
+                let fg = if is_current { pal.on_accent } else { pal.text }
+                let st = v.style(ui.Style {
+                    bg: .Some(bg)
+                    hover_bg: .Some(pal.accent_soft)
+                    pressed_bg: .Some(pal.accent)
+                    hover_color: .Some(pal.accent)
+                    border_w: 1.0
+                    border: .Some(if is_current { pal.accent } else { pal.border })
+                    radius: 6.0
+                    color: .Some(fg)
+                    font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+                })
+                let msg = if secondary { Msg.SecondaryNavigate { book, chapter: c } } else { Msg.Navigate { book, chapter: c } }
+                let chip_key = if secondary { "sec_ch$c" } else { "ch$c" }
+                v.button_box(chip_key, "${c + 1u64}", .Fixed { pt: 33.0 }, .Fixed { pt: 34.0 }, st, msg)
+                c += 1u64
+            }
+        }
+        r += 8u64
+    }
+}
+
+priv fn book_list_col(mut v: ui.View<Msg>, m: Model, pal: Palette, selected: u64, secondary: bool, height: f32) {
+    let list_key = if secondary { "sec_book_scroll" } else { "book_scroll" }
+    v.scroll(list_key, ui.Box { w: .Fixed { pt: 184.0 }, h: .Fixed { pt: height } }) { mut v =>
+        v.col("book_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            for i in 0..m.books.len() {
+                let .Some(b) = m.books.get_view(i) else { continue }
+                let msg = if secondary { Msg.SecondaryPickerBookHighlighted { book: i } } else { Msg.PickerBookHighlighted { book: i } }
+                let row_key = if secondary { "sec_book$i" } else { "book$i" }
+                list_row_btn(mut v, row_key, b.name.clone(), i == selected, pal, msg)
+            }
+        }
+    }
+}
+
+priv fn draw_book_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+    let pw = vw - 32.0
+    if pw > 520.0 { pw = 520.0 }
+    if pw < 260.0 { pw = 260.0 }
+    panel_overlay(mut v, "book_panel_layer", 124.0, 24.0, pw, pal, false) { mut v =>
+        if pw >= 480.0 {
+            v.row("book_panel_row", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                book_list_col(mut v, m, pal, m.picker_book, false, 320.0)
+                divider_v(mut v, "book_div", pal)
+                v.col("chapters_col", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 2.0, bottom: 2.0 } }) { mut v =>
+                    txt_box(mut v, "chapters_title", book_name_at(m, m.picker_book), .Fill, .Hug, ui.Style {
+                        color: .Some(pal.text)
+                        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                    })
+                    chapter_chips(mut v, m, pal, m.picker_book, m.book_index, m.chapter_index, false)
+                }
+            }
+        } else {
+            v.col("book_panel_col", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                book_list_col(mut v, m, pal, m.picker_book, false, 150.0)
+                txt_box(mut v, "chapters_title", book_name_at(m, m.picker_book), .Fill, .Hug, ui.Style {
+                    color: .Some(pal.text)
+                    font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                })
+                chapter_chips(mut v, m, pal, m.picker_book, m.book_index, m.chapter_index, false)
+            }
+        }
+    }
+}
+
+priv fn draw_version_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32, book_btn_w: f32) {
+    let pw = vw - 32.0
+    if pw > 340.0 { pw = 340.0 }
+    if pw < 240.0 { pw = 240.0 }
+    let left = 24.0 + book_btn_w + 10.0
+    if left + pw > vw - 8.0 { left = vw - pw - 8.0 }
+    if left < 8.0 { left = 8.0 }
+    panel_overlay(mut v, "version_panel_layer", 124.0, left, pw, pal, false) { mut v =>
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_style(mut v, pal, 999.0) }
+        v.field("ver_filter", "Search translations", m.version_filter, spec, |move f| Msg.VersionFilterChanged { filter: move f })
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.VersionFilterChanged { filter: m.version_filter.clone() })
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.VersionFilterChanged { filter: m.version_filter.clone() })
+        v.scroll("ver_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 } }) { mut v =>
+            v.col("ver_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let shown: u64 = 0u64
+                for i in 0..m.catalog.len() {
+                    let .Some(t) = m.catalog.get_view(i) else { continue }
+                    if !contains_ci(t.abbr, m.version_filter) && !contains_ci(t.name, m.version_filter) { continue }
+                    shown += 1u64
+                    let current = t.abbr == m.translation_abbr
+                    let label = if current { "${t.abbr}  ${t.name}  ✓" } else { "${t.abbr}  ${t.name}" }
+                    list_row_btn(mut v, "ver$i", label, current, pal, Msg.SelectTranslation { abbr: t.abbr.clone() })
+                }
+                if shown == 0u64 {
+                    txt(mut v, "ver_empty", "No translations found.", ui.Style {
+                        color: .Some(pal.muted)
+                        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                        pad: ui.Insets.all(10.0)
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn stepper(mut v: ui.View<Msg>, key: str, label: str, value_text: str, pal: Palette, move dec_msg: Msg, move inc_msg: Msg) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        txt_box(mut v, "label", label, .Fill, .Hug, ui.Style {
+            color: .Some(pal.muted)
+            font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        })
+        let btn_st = v.style(ui.Style {
+            bg: .Some(pal.surface)
+            hover_bg: .Some(pal.hover)
+            pressed_bg: .Some(pal.accent_soft)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 999.0
+            corners: ui.CornerShape.Capsule
+            color: .Some(pal.text)
+            font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+        })
+        v.button_box("dec", "-", .Fixed { pt: 34.0 }, .Fixed { pt: 30.0 }, btn_st, move dec_msg)
+        txt_box(mut v, "value", value_text, .Fixed { pt: 52.0 }, .Hug, ui.Style {
+            color: .Some(pal.text)
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+        })
+        v.button_box("inc", "+", .Fixed { pt: 34.0 }, .Fixed { pt: 30.0 }, btn_st, move inc_msg)
+    }
+}
+
+priv fn theme_btn(mut v: ui.View<Msg>, key: str, label: str, selected: bool, bgc: ui.Color, fg: ui.Color, pal: Palette, move msg: Msg) {
+    let bd = if selected { pal.accent } else { pal.border }
+    let bw = if selected { 2.0 } else { 1.0 }
+    let text = if selected { "${label} ✓" } else { label }
+    let st = v.style(ui.Style {
+        bg: .Some(bgc)
+        hover_bg: .Some(bgc)
+        pressed_bg: .Some(bgc)
+        border_w: bw
+        border: .Some(bd)
+        radius: 999.0
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(10.0, 5.0)
+        color: .Some(fg)
+        font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    v.button_box(key, text, .Hug, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+priv fn draw_settings_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32, vh: f32) {
+    let pw = vw - 32.0
+    if pw > 320.0 { pw = 320.0 }
+    if pw < 240.0 { pw = 240.0 }
+    let left = vw - pw - 24.0
+    if left < 8.0 { left = 8.0 }
+    let max_h: f32 = if m.tts_available { 440.0 } else { 228.0 }
+    let sh_h = std.num.min(max_h, std.num.max(208.0, vh - 180.0))
+    panel_overlay(mut v, "settings_panel_layer", 124.0, left, pw, pal, false) { mut v =>
+        v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fixed { pt: sh_h } }) { mut v =>
+            v.col("settings_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+                txt_box(mut v, "settings_title", "Text settings", .Fill, .Hug, ui.Style {
+                    color: .Some(pal.text)
+                    font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                })
+                stepper(mut v, "font_row", "Font size", fmt_whole(clamped_font_size(m)), pal, Msg.SetFontSize { value: clamped_font_size(m) - 1.0 }, Msg.SetFontSize { value: clamped_font_size(m) + 1.0 })
+                stepper(mut v, "line_row", "Line spacing", fmt_fixed2(clamped_line_height(m)), pal, Msg.SetLineHeight { value: clamped_line_height(m) - 0.05 }, Msg.SetLineHeight { value: clamped_line_height(m) + 0.05 })
+                v.col("theme_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    txt_box(mut v, "theme_label", "Theme", .Fill, .Hug, ui.Style {
+                        color: .Some(pal.muted)
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    })
+                    v.row("theme_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        theme_btn(mut v, "theme_light", "Light", m.theme == Theme.Light, rgb(255u8, 255u8, 255u8), rgb(51u8, 51u8, 51u8), pal, Msg.SetTheme { theme: Theme.Light })
+                        theme_btn(mut v, "theme_sepia", "Sepia", m.theme == Theme.Sepia, rgb(245u8, 240u8, 232u8), rgb(61u8, 52u8, 38u8), pal, Msg.SetTheme { theme: Theme.Sepia })
+                        theme_btn(mut v, "theme_dark", "Dark", m.theme == Theme.Dark, rgb(30u8, 30u8, 30u8), rgb(228u8, 228u8, 231u8), pal, Msg.SetTheme { theme: Theme.Dark })
+                    }
+                }
+                if m.tts_available {
+                    v.col("voice_col", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        txt_box(mut v, "voice_label", "Voice", .Fill, .Hug, ui.Style {
+                            color: .Some(pal.muted)
+                            font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                        })
+                        let prev_group = ""
+                        for i in 0..m.voices.len() {
+                            let .Some(vo) = m.voices.get_view(i) else { continue }
+                            if vo.group != prev_group {
+                                prev_group = vo.group.clone()
+                                txt(mut v, "vgroup$i", vo.group.clone(), ui.Style {
+                                    color: .Some(pal.muted)
+                                    font: ui.Font.sized(11.0, ui.FACE_BOLD)
+                                    pad: ui.Insets { left: 4.0, top: 6.0, right: 0.0, bottom: 0.0 }
+                                })
+                            }
+                            list_row_btn(mut v, "voice$i", vo.name.clone(), vo.id == m.tts_voice, pal, Msg.SetVoice { id: vo.id.clone() })
+                        }
+                    }
+                    stepper(mut v, "speed_row", "Speed", "${fmt_fixed1(clamped_tts_speed(m))}x", pal, Msg.SetTtsSpeed { value: clamped_tts_speed(m) - 0.1 }, Msg.SetTtsSpeed { value: clamped_tts_speed(m) + 0.1 })
+                    let cache_text = if m.tts_cache_source.is_empty() { "Cache not reported" } else { "${m.tts_cache_count} verses cached locally (${m.tts_cache_source})" }
+                    txt_box(mut v, "cache_text", cache_text, .Fill, .Hug, ui.Style {
+                        color: .Some(pal.muted)
+                        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_search_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+    let sw = search_width(vw)
+    let pw = sw
+    if pw < 260.0 { pw = 260.0 }
+    if pw > vw - 24.0 { pw = vw - 24.0 }
+    let pad_x = if vw < 640.0 { 14.0 } else { 24.0 }
+    let rem_left: f32 = pad_x + 164.0
+    if vw >= 900.0 { rem_left += 18.0 + 140.0 }
+    let rem_right: f32 = vw - pad_x
+    if vw >= 640.0 { rem_right -= 18.0 + 86.0 }
+    let field_left = rem_left + (rem_right - rem_left - sw) * 0.5
+    let left = field_left + (sw - pw) * 0.5
+    if left < 8.0 { left = 8.0 }
+    if left + pw > vw - 8.0 { left = vw - pw - 8.0 }
+    panel_overlay(mut v, "search_panel_layer", 72.0, left, pw, pal, true) { mut v =>
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.SearchMove { delta: 1i64 })
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.SearchMove { delta: -1i64 })
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SearchSubmit)
+        if m.search_searching {
+            txt(mut v, "search_status", "Searching...", ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                pad: ui.Insets.all(12.0)
+            })
+        } else if m.search_hits.is_empty() {
+            txt(mut v, "search_status", "No results found.", ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                pad: ui.Insets.all(12.0)
+            })
+        } else {
+            let hh = m.search_hits.len().to_f32() * 54.0
+            if hh > 360.0 { hh = 360.0 }
+            if hh < 60.0 { hh = 60.0 }
+            v.scroll("search_scroll", ui.Box { w: .Fill, h: .Fixed { pt: hh } }) { mut v =>
+                v.col("search_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    for i in 0..m.search_hits.len() {
+                        let .Some(hit) = m.search_hits.get_view(i) else { continue }
+                        let active = m.search_active == Option.Some(i)
+                        let bg = if active { pal.hover } else { ui.Color.clear() }
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(bg)
+                            hover_bg: .Some(pal.hover)
+                            radius: 6.0
+                            pad: ui.Insets.xy(10.0, 7.0)
+                        })
+                        v.row("hit$i", ui.Box { w: .Fill, h: .Hug, min_h: 48.0, style: row_st, gap: 0.0 }) { mut v =>
+                            v.on_click(Msg.SearchHitPressed { index: i })
+                            v.col("hit_col", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                txt_box(mut v, "hit_ref", hit.reference.clone(), .Fill, .Hug, ui.Style {
+                                    color: .Some(pal.accent)
+                                    font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+                                })
+                                txt(mut v, "hit_text", clean_verse_text(hit.text), ui.Style {
+                                    color: .Some(pal.muted)
+                                    font: ui.Font.sized(13.5, SERIF_FACE)
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn chapter_present(m: Model, column: Column) -> bool {
+    match column {
+        Column.Primary => m.chapter is .Some(_)
+        Column.Secondary => m.secondary_chapter is .Some(_)
+    }
+}
+
+priv fn draw_chapter_body(mut v: ui.View<Msg>, m: Model, pal: Palette, prefix: str, column: Column, title_pt: f32, vw: f32) {
+    if !chapter_present(m, column) {
+        if m.loading {
+            v.col("loading", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 36.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let bar = v.style(ui.Style { bg: .Some(pal.hover), radius: 4.0 })
+                v.rect("sk1", ui.Box { w: .Fill, max_w: 280.0, h: .Fixed { pt: 24.0 }, style: bar })
+                v.rect("sk2", ui.Box { w: .Fill, max_w: 620.0, h: .Fixed { pt: 14.0 }, style: bar })
+                v.rect("sk3", ui.Box { w: .Fill, max_w: 560.0, h: .Fixed { pt: 14.0 }, style: bar })
+                v.rect("sk4", ui.Box { w: .Fill, max_w: 600.0, h: .Fixed { pt: 14.0 }, style: bar })
+                v.rect("sk5", ui.Box { w: .Fill, max_w: 420.0, h: .Fixed { pt: 14.0 }, style: bar })
+            }
+        } else if !m.error.is_empty() {
+            v.col("load_error", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 24.0, top: 80.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+                txt_box(mut v, "err_title", "Couldn't load this chapter.", .Fixed { pt: 440.0 }, .Hug, ui.Style {
+                    color: .Some(pal.text)
+                    font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+                })
+                txt_box(mut v, "err_detail", m.error.clone(), .Fixed { pt: 440.0 }, .Hug, ui.Style {
+                    color: .Some(pal.muted)
+                    font: ui.Font.aligned(13.5, ui.FACE_REGULAR, ui.TextAlign.Center)
+                })
+            }
+        }
+        return
+    }
+    let ctx = verse_ctx(m, column, vw)
+    let (book_name, chapter_number, verse_count): (str, u64, u64) = match column {
+        Column.Primary => match m.chapter {
+            Option.Some(ch) => (ch.book_name.clone(), ch.chapter_number, ch.verses.len())
+            Option.None => ("", 1u64, 0u64)
+        }
+        Column.Secondary => match m.secondary_chapter {
+            Option.Some(ch) => (ch.book_name.clone(), ch.chapter_number, ch.verses.len())
+            Option.None => ("", 1u64, 0u64)
+        }
+    }
+    txt_box(mut v, "title", "${book_name} ${chapter_number}", .Fill, .Hug, ui.Style {
+        color: .Some(pal.text)
+        font: ui.Font.aligned(title_pt, SERIF_FACE, ui.TextAlign.Center)
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 30.0 }
+    })
+    for i in 0..verse_count {
+        let text = match column {
+            Column.Primary => match m.chapter {
+                Option.Some(ch) => ch.verses[i].clone()
+                Option.None => ""
+            }
+            Column.Secondary => match m.secondary_chapter {
+                Option.Some(ch) => ch.verses[i].clone()
+                Option.None => ""
+            }
+        }
+        draw_verse_row(mut v, pal, prefix, column, ctx, i, text)
+        v.spacer("gap$i", .Fixed { pt: 1.0 }, .Fixed { pt: ctx.row_gap })
+    }
+}
+
+// Keep byte ranges in the original cleaned string for both painting and text hit-testing.
+priv fn verse_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Vec<VerseLine> {
+    let n = text.len()
+    if n == 0u64 || v.measure_text(text, font) <= width {
+        return [VerseLine { start: 0u64, end: n }]
+    }
+    let edges: Vec<u64> = []
+    for i in 1u64..n { if text.byte(i) == 32u8 { edges.push(i) } }
+    edges.push(n)
+    let start = 0u64
+    let first = 0u64
+    let lines: Vec<VerseLine> = []
+    while first < edges.len() {
+        let lo = first
+        let hi = edges.len()
+        while lo + 1u64 < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if v.measure_text(text[start..edges[mid]].clone(), font) <= width { lo = mid }
+            else { hi = mid }
+        }
+        let end = edges[lo]
+        lines.push(VerseLine { start, end })
+        first = lo + 1u64
+        start = end + 1u64
+    }
+    lines
+}
+
+priv fn verse_pointer(move e: ui.InputEvent, column: Column, i: u64, ctx: VerseCtx, lines: [VerseLine]) -> ui.Reply<Msg> {
+    if lines.len == 0u64 { return .Pass }
+    let dragging = if ctx.text_selection is .Some(sel) { sel.column == column && sel.verse == i && !sel.ready } else { false }
+    let phase = match move e.kind {
+        .Down { button: .Left, .. } => TextPhase.Down,
+        .Move if dragging => TextPhase.Drag,
+        .Up { button: .Left } if dragging => TextPhase.Up,
+        .Cancel if dragging => return .Send(Msg.ClearTextSelection),
+        .Key { key: .Char { ch: 99u32 }, .. } if e.mods.ctrl || e.mods.cmd => return .Send(Msg.CopyTextSelection),
+        _ => return .Pass,
+    }
+    let idx = if e.y <= 0.0 { 0u64 } else { std.num.min((e.y / ctx.line_pitch).to_u64(), lines.len - 1u64) }
+    let x = if e.y < 0.0 { 0.0 } else if e.y >= ctx.line_pitch * lines.len.to_f32() { ctx.text_w * 2.0 } else { e.x }
+    .Send(Msg.TextPointer { target: TextHit { phase, column, verse: i, line: lines[idx], x } })
+}
+
+priv fn paint_selection(mut v: ui.View<Msg>, text: str, lines: [VerseLine], sel: TextSelection, ctx: VerseCtx, font: ui.Font, pal: Palette) {
+    for j in 0u64..lines.len {
+        let line = lines[j]
+        let start = std.num.max(sel.start(), line.start)
+        let end = std.num.min(sel.end(), line.end)
+        if start >= end { continue }
+        let x = if start == line.start { 0.0 } else { v.measure_text(text[line.start..start].clone(), font) }
+        let right = v.measure_text(text[line.start..end].clone(), font)
+        if right > x {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x, y: j.to_f32() * ctx.line_pitch, w: right - x, h: ctx.line_pitch },
+                fill: pal.accent_soft, radius: 2.0,
+            })
+        }
+    }
+}
+
+priv fn draw_verse_row(mut v: ui.View<Msg>, pal: Palette, prefix: str, column: Column, ctx: VerseCtx, i: u64, text: str) {
+    let playing = ctx.playing == Option.Some(i)
+    let in_sel = false
+    match (ctx.sel_start, ctx.sel_end) {
+        (Option.Some(a), Option.Some(b)) => { in_sel = ctx.sel_active && i >= a && i <= b }
+        _ => {}
+    }
+    let bg_opt: Option<ui.Color> = if playing { Option.Some(pal.accent_soft) } else if in_sel { Option.Some(pal.hover) } else { Option.None }
+    let bw = if playing { 1.0 } else { 0.0 }
+    let row_st = v.style(ui.Style {
+        bg: bg_opt
+        border_w: bw
+        border: .Some(pal.accent)
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    v.row("${prefix}v$i", ui.Box { w: .Fill, h: .Hug, style: row_st, gap: 8.0, align: .Start }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed { pt: 30.0 }, h: .Hug, gap: 4.0 }) { mut v =>
+            if ctx.tts {
+                if playing && ctx.speaking {
+                    rail_btn(mut v, "play", "■", true, pal, Msg.StopPlayback)
+                } else {
+                    rail_btn(mut v, "play", "▶", true, pal, Msg.PlayVerse { column, verse: i })
+                }
+            }
+            rail_btn(mut v, "cmp", "⇄", false, pal, Msg.OpenCompare { column, verse: i })
+        }
+        txt_box(mut v, "num", "${i + 1u64}", .Fixed { pt: 26.0 }, .Hug, ui.Style {
+            color: .Some(pal.verse_num)
+            font: ui.Font.aligned(11.0, ui.FACE_BOLD, ui.TextAlign.Right)
+            pad: ui.Insets { left: 0.0, top: 5.0, right: 4.0, bottom: 0.0 }
+        })
+        v.col("vcol", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            let clean = clean_verse_text(text)
+            let font = ui.Font.sized(ctx.font_pt, SERIF_FACE)
+            let lines = verse_lines(mut v, clean, font, ctx.text_w)
+            let selection: Option<TextSelection> = if ctx.text_selection is .Some(sel) && sel.column == column && sel.verse == i {
+                .Some(sel)
+            } else { .None }
+            let ready = if selection is .Some(sel) { sel.ready && sel.start() != sel.end() } else { false }
+            v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                if selection is .Some(sel) { paint_selection(mut v, clean, lines, sel, ctx, font, pal) }
+                for j in 0u64..lines.len() {
+                    let line = lines[j]
+                    txt_box(mut v, "line$j", clean[line.start..line.end].clone(), .Fill,
+                        .Fixed { pt: ctx.line_pitch }, ui.Style { color: .Some(pal.text), font })
+                }
+            }
+            v.on_input { move ev => verse_pointer(move ev, column, i, ctx, lines) }
+            v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+                if ready {
+                    small_chip(mut v, "copy_sel", "Copy text", false, pal, Msg.CopyTextSelection)
+                    if ctx.tts {
+                        if ctx.speaking { small_chip(mut v, "play_sel", "Stop", true, pal, Msg.StopPlayback) }
+                        else { small_chip(mut v, "play_sel", "Play text", false, pal, Msg.PlayTextSelection) }
+                    }
+                } else {
+                    small_chip(mut v, "copy", "Copy", false, pal, Msg.CopyVerse { column, verse: i })
+                }
+                if ctx.tts && !ready {
+                    small_chip(mut v, "sel", if in_sel { "Selected" } else { "Select" }, in_sel, pal, Msg.ToggleVerseSelect { column, verse: i })
+                    if in_sel {
+                        let a = match ctx.sel_start { Option.Some(x) => x, Option.None => i }
+                        let b = match ctx.sel_end { Option.Some(x) => x, Option.None => i }
+                        small_chip(mut v, "playrange", "Play range", false, pal, Msg.PlaySelectionRange { column, start: a, end: b })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn nav_arrow(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, pal: Palette, move msg: Msg) {
+    if enabled {
+        let st = v.style(ui.Style {
+            bg: .Some(pal.surface)
+            hover_bg: .Some(pal.accent)
+            pressed_bg: .Some(pal.accent)
+            hover_color: .Some(pal.on_accent)
+            pressed_color: .Some(pal.on_accent)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 999.0
+            corners: ui.CornerShape.Circle
+            color: .Some(pal.muted)
+            font: ui.Font.aligned(20.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+        })
+        v.button_box(key, label, .Fixed { pt: 40.0 }, .Fixed { pt: 40.0 }, st, move msg)
+    } else {
+        let st = v.style(ui.Style {
+            bg: .Some(pal.surface)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 999.0
+            corners: ui.CornerShape.Circle
+            opacity: 0.35
+        })
+        v.stack(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, style: st }) { mut v =>
+            txt_box(mut v, "glyph", label, .Fill, .Fill, ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.aligned(20.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+                pad: ui.Insets { left: 0.0, top: 7.0, right: 0.0, bottom: 0.0 }
+            })
+        }
+    }
+}
+
+priv fn draw_single(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+    let pad_x = if vw < 640.0 { 18.0 } else { 40.0 }
+    let pad_y = if vw < 640.0 { 24.0 } else { 36.0 }
+    let scroll_key = if m.scroll_generation == 0u64 { "read_scroll" } else { "read_scroll${m.scroll_generation}" }
+    v.scroll(scroll_key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("read_center", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.col("page", ui.Box { w: .Fill, max_w: 780.0, h: .Hug, pad: ui.Insets.xy(pad_x, pad_y) }) { mut v =>
+                draw_chapter_body(mut v, m, pal, "p", Column.Primary, 26.0, vw)
+            }
+        }
+    }
+}
+
+priv fn secondary_label(m: Model) -> str {
+    let name = book_name_at(m, m.secondary_book_index)
+    if name.is_empty() { "${m.secondary_chapter_index + 1u64}" } else { "${name} ${m.secondary_chapter_index + 1u64}" }
+}
+
+priv fn draw_secondary_panel(mut v: ui.View<Msg>, m: Model, pal: Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 10.0
+        pad: ui.Insets.all(10.0)
+    })
+    v.col("sec_panel", ui.Box { w: .Fill, h: .Hug, style: st, gap: 8.0 }) { mut v =>
+        if m.open_panel == Panel.SecondaryVersions {
+            v.scroll("sec_ver_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 } }) { mut v =>
+                v.col("sec_ver_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    for i in 0..m.catalog.len() {
+                        let .Some(t) = m.catalog.get_view(i) else { continue }
+                        list_row_btn(mut v, "secver$i", "${t.abbr}  ${t.name}", t.abbr == m.secondary_abbr, pal, Msg.SelectSecondaryTranslation { abbr: t.abbr.clone() })
+                    }
+                }
+            }
+        } else {
+            v.row("sec_panel_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                book_list_col(mut v, m, pal, m.secondary_picker_book, true, 200.0)
+                v.col("sec_chapters_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    txt_box(mut v, "sec_chapters_title", book_name_at(m, m.secondary_picker_book), .Fill, .Hug, ui.Style {
+                        color: .Some(pal.text)
+                        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+                    })
+                    chapter_chips(mut v, m, pal, m.secondary_picker_book, m.secondary_book_index, m.secondary_chapter_index, true)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_parallel_header(mut v: ui.View<Msg>, m: Model, pal: Palette, secondary: bool) {
+    let col_key = if secondary { "sec_head" } else { "prim_head" }
+    let head_bg = v.style(ui.Style { bg: .Some(pal.bg) })
+    v.col(col_key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("col_head", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, style: head_bg, align: .Center, pad: ui.Insets.xy(16.0, 6.0), gap: 8.0 }) { mut v =>
+            if secondary {
+                if m.mode == ViewMode.Chapters {
+                    txt_box(mut v, "sec_label", secondary_label(m), .Fixed { pt: 160.0 }, .Hug, ui.Style {
+                        color: .Some(pal.text)
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    })
+                } else {
+                    txt_box(mut v, "sec_label", m.secondary_abbr.clone(), .Fixed { pt: 160.0 }, .Hug, ui.Style {
+                        color: .Some(pal.text)
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    })
+                }
+                v.spacer("flex", .Fill, .Fixed { pt: 1.0 })
+                if m.mode == ViewMode.Chapters {
+                    nav_arrow_small(mut v, "sec_prev", "<", !secondary_at_start(m), pal, Msg.SecondaryPrevChapter)
+                    chip(mut v, "sec_picker_btn", "${secondary_label(m)} ▾", m.open_panel == Panel.SecondaryChapter, pal, Msg.TogglePanel { panel: Panel.SecondaryChapter })
+                    nav_arrow_small(mut v, "sec_next", ">", !secondary_at_end(m), pal, Msg.SecondaryNextChapter)
+                } else {
+                    chip(mut v, "sec_ver_btn", "${m.secondary_abbr} ▾", m.open_panel == Panel.SecondaryVersions, pal, Msg.TogglePanel { panel: Panel.SecondaryVersions })
+                }
+            } else {
+                if m.mode == ViewMode.Chapters {
+                    txt_box(mut v, "prim_label", book_button_label(m), .Fixed { pt: 160.0 }, .Hug, ui.Style {
+                        color: .Some(pal.text)
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    })
+                } else {
+                    txt_box(mut v, "prim_label", m.translation_abbr.clone(), .Fixed { pt: 160.0 }, .Hug, ui.Style {
+                        color: .Some(pal.text)
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                    })
+                }
+                v.spacer("flex", .Fill, .Fixed { pt: 1.0 })
+                txt_box(mut v, "badge", "PRIMARY", .Fixed { pt: 78.0 }, .Hug, ui.Style {
+                    bg: .Some(pal.accent_soft)
+                    radius: 999.0
+                    corners: ui.CornerShape.Capsule
+                    pad: ui.Insets.xy(8.0, 2.0)
+                    color: .Some(pal.accent)
+                    font: ui.Font.aligned(9.5, ui.FACE_BOLD, ui.TextAlign.Center)
+                })
+            }
+        }
+        divider_h(mut v, "col_div", pal)
+        if secondary && (m.open_panel == Panel.SecondaryVersions || m.open_panel == Panel.SecondaryChapter) {
+            draw_secondary_panel(mut v, m, pal)
+        }
+    }
+}
+
+priv fn draw_parallel_body(mut v: ui.View<Msg>, m: Model, pal: Palette, secondary: bool, vw: f32) {
+    let key = if secondary { "sec_body" } else { "prim_body" }
+    let prefix = if secondary { "s" } else { "p" }
+    let column = if secondary { Column.Secondary } else { Column.Primary }
+    let pad_x = if vw < 640.0 { 16.0 } else { 28.0 }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(pad_x, 24.0) }) { mut v =>
+            draw_chapter_body(mut v, m, pal, prefix, column, 21.0, vw)
+        }
+        if secondary && m.secondary_chapter is .Some(ch) && !ch.copyright.is_empty() {
+            txt_box(mut v, "sec_copyright", ch.copyright.clone(), .Fill, .Hug, ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.aligned(11.5, ui.FACE_REGULAR, ui.TextAlign.Center)
+                pad: ui.Insets { left: 20.0, top: 10.0, right: 20.0, bottom: 32.0 }
+            })
+        }
+    }
+}
+
+priv fn nav_arrow_small(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, pal: Palette, move msg: Msg) {
+    if enabled {
+        let st = v.style(ui.Style {
+            bg: .Some(pal.surface)
+            hover_bg: .Some(pal.hover)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 999.0
+            corners: ui.CornerShape.Capsule
+            color: .Some(pal.muted)
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+        })
+        v.button_box(key, label, .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, st, move msg)
+    } else {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            bg: .Some(pal.surface)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 999.0
+            corners: ui.CornerShape.Capsule
+            opacity: 0.4
+            color: .Some(pal.muted)
+            font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+        })
+        v.row(key, ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, style: st, align: .Center, justify: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            txt_box(mut v, "glyph", label, .Hug, .Hug, ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+            })
+        }
+    }
+}
+
+priv fn draw_reading(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+    let stacked = vw < 900.0 && m.mode != ViewMode.Single
+    let flow = if m.scroll_generation == 0u64 { "parallel_flow" } else { "parallel_flow${m.scroll_generation}" }
+    v.row("reading", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        nav_arrow(mut v, "prev_arrow", "<", !at_start(m), pal, Msg.PrevChapter)
+        if m.mode == ViewMode.Single {
+            draw_single(mut v, m, pal, vw)
+        } else if stacked {
+            v.scroll(flow, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("stacked_cols", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    v.col("prim_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        draw_parallel_header(mut v, m, pal, false)
+                        draw_parallel_body(mut v, m, pal, false, vw)
+                    }
+                    divider_h(mut v, "par_div", pal)
+                    v.col("sec_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        draw_parallel_header(mut v, m, pal, true)
+                        draw_parallel_body(mut v, m, pal, true, vw)
+                    }
+                }
+            }
+        } else {
+            v.col("wide_parallel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.row("parallel_headers", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
+                    draw_parallel_header(mut v, m, pal, false)
+                    divider_v(mut v, "par_div", pal)
+                    draw_parallel_header(mut v, m, pal, true)
+                }
+                // One native scroll viewport gives both chapters the same offset.
+                v.scroll(flow, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.row("side_by_side", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
+                        draw_parallel_body(mut v, m, pal, false, vw)
+                        divider_v(mut v, "par_div", pal)
+                        draw_parallel_body(mut v, m, pal, true, vw)
+                    }
+                }
+            }
+        }
+        nav_arrow(mut v, "next_arrow", ">", !at_end(m), pal, Msg.NextChapter)
+    }
+}
+
+priv fn draw_footer(mut v: ui.View<Msg>, m: Model, pal: Palette) {
+    let foot_bg = v.style(ui.Style { bg: .Some(pal.surface) })
+    v.col("footer", ui.Box { w: .Fill, h: .Hug, style: foot_bg }) { mut v =>
+        divider_h(mut v, "foot_div", pal)
+        v.col("foot_col", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0, pad: ui.Insets.xy(24.0, 9.0) }) { mut v =>
+            if !m.status.is_empty() {
+                txt_box(mut v, "status_text", m.status.clone(), .Fill, .Hug, ui.Style {
+                    color: .Some(pal.accent)
+                    font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+                })
+            }
+            let copy = match m.chapter {
+                Option.Some(ch) => ch.copyright.clone()
+                Option.None => ""
+            }
+            let foot_text = if copy.is_empty() { "Bible App - offline" } else { copy }
+            txt_box(mut v, "copyright_text", foot_text, .Fill, .Hug, ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+            })
+        }
+    }
+}
+
+priv fn draw_compare_sheet(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pal.overlay) })
+    v.stack("compare_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        let esc_msg = if m.open_panel == Panel.ComparePicker { Msg.EscapePressed } else { Msg.CloseCompare }
+        v.key(ui.KeyIn.Escape, ui.Mods {}, esc_msg)
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("compare_backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(Msg.CloseCompare)
+        v.col("compare_frame", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), align: .Center }) { mut v =>
+            let sheet_w = vw - 32.0
+            if sheet_w > 760.0 { sheet_w = 760.0 }
+            v.col("compare_sheet", ui.Box { w: .Fixed { pt: sheet_w }, h: .Fill, style: card_style(mut v, pal), pad: ui.Insets.zero() }) { mut v =>
+                v.row("compare_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets { left: 20.0, top: 13.0, right: 14.0, bottom: 11.0 } }) { mut v =>
+                    v.col("compare_title", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                        txt_box(mut v, "compare_ref", m.compare_reference.clone(), .Fixed { pt: 320.0 }, .Hug, ui.Style {
+                            color: .Some(pal.text)
+                            font: ui.Font.sized(20.0, SERIF_FACE)
+                        })
+                        txt_box(mut v, "compare_sub", "in every translation", .Fixed { pt: 320.0 }, .Hug, ui.Style {
+                            color: .Some(pal.muted)
+                            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                        })
+                    }
+                    v.spacer("flex", .Fill, .Fixed { pt: 1.0 })
+                    let count = compare_count(m)
+                    let picker_label = if count == m.catalog.len() && !m.catalog.is_empty() { "${count} versions ▾" } else { "${count} selected ▾" }
+                    chip(mut v, "compare_picker_btn", picker_label, m.open_panel == Panel.ComparePicker, pal, Msg.TogglePanel { panel: Panel.ComparePicker })
+                    let close_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(pal.hover)
+                        radius: 999.0
+                        corners: ui.CornerShape.Circle
+                        color: .Some(pal.muted)
+                        font: ui.Font.aligned(15.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+                    })
+                    v.button_box("compare_close", "X", .Fixed { pt: 34.0 }, .Fixed { pt: 34.0 }, close_st, Msg.CloseCompare)
+                }
+                divider_h(mut v, "compare_div", pal)
+                if m.open_panel == Panel.ComparePicker {
+                    draw_compare_picker(mut v, m, pal)
+                    divider_h(mut v, "compare_picker_div", pal)
+                }
+                v.scroll("compare_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("compare_items", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets { left: 20.0, top: 6.0, right: 20.0, bottom: 24.0 } }) { mut v =>
+                        let loaded: u64 = 0u64
+                        let visible: u64 = 0u64
+                        for i in 0..m.compare_entries.len() {
+                            let .Some(entry) = m.compare_entries.get_view(i) else { continue }
+                            if entry.loaded { loaded += 1u64 }
+                            if !compare_visible(m, entry.abbr) { continue }
+                            visible += 1u64
+                            draw_compare_card(mut v, pal, entry.abbr.clone(), entry.name.clone(), entry.copyright.clone(), entry.text.clone(), entry.loaded, entry.abbr == m.compare_current_abbr, clamped_font_size(m))
+                        }
+                        if visible == 0u64 {
+                            if m.compare_loading {
+                                txt(mut v, "compare_loading", "Loading translations...", ui.Style {
+                                    color: .Some(pal.muted)
+                                    font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                                    pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 }
+                                })
+                            } else {
+                                txt_box(mut v, "compare_empty", "No translations selected. Open the picker above and choose some to compare.", .Fill, .Hug, ui.Style {
+                                    color: .Some(pal.muted)
+                                    font: ui.Font.aligned(14.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+                                    pad: ui.Insets { left: 16.0, top: 32.0, right: 16.0, bottom: 0.0 }
+                                })
+                            }
+                        }
+                        if m.compare_loading {
+                            txt(mut v, "compare_status", "Loading translations... ${loaded}/${m.compare_entries.len()}", ui.Style {
+                                color: .Some(pal.muted)
+                                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Center)
+                                pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_compare_card(mut v: ui.View<Msg>, pal: Palette, abbr: str, name: str, copyright: str, text: str, loaded: bool, current: bool, font_pt: f32) {
+    let bg = if current { pal.accent_soft } else { pal.bg }
+    let bd = if current { pal.accent } else { pal.border }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(bd)
+        radius: 10.0
+        pad: ui.Insets.xy(18.0, 13.0)
+    })
+    v.col("card", ui.Box { w: .Fill, h: .Hug, style: st, gap: 7.0 }) { mut v =>
+        v.row("card_head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            let badge_fg = if current { pal.accent } else { pal.muted }
+            txt_box(mut v, "badge", abbr.clone(), .Fixed { pt: 64.0 }, .Hug, ui.Style {
+                bg: .Some(pal.surface)
+                border_w: 1.0
+                border: .Some(badge_fg)
+                radius: 6.0
+                pad: ui.Insets.xy(8.0, 2.0)
+                color: .Some(badge_fg)
+                font: ui.Font.aligned(11.0, ui.FACE_BOLD, ui.TextAlign.Center)
+            })
+            txt_box(mut v, "entry_name", if name.is_empty() { abbr.clone() } else { name }, .Fixed { pt: 320.0 }, .Hug, ui.Style {
+                color: .Some(pal.text)
+                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+            })
+            v.spacer("flex", .Fill, .Fixed { pt: 1.0 })
+            if current {
+                txt_box(mut v, "you_label", "You're reading", .Fixed { pt: 112.0 }, .Hug, ui.Style {
+                    color: .Some(pal.gold)
+                    font: ui.Font.aligned(10.0, ui.FACE_BOLD, ui.TextAlign.Right)
+                })
+            }
+        }
+        if loaded {
+            if text.is_empty() {
+                txt(mut v, "entry_text", "Not available in this translation.", ui.Style {
+                    color: .Some(pal.muted)
+                    font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                })
+            } else {
+                txt_box(mut v, "entry_text", clean_verse_text(text), .Fill, .Hug, ui.Style {
+                    color: .Some(pal.text)
+                    font: ui.Font.sized(font_pt, SERIF_FACE)
+                })
+            }
+            if !copyright.is_empty() {
+                txt_box(mut v, "entry_copy", copyright, .Fill, .Hug, ui.Style {
+                    color: .Some(pal.muted)
+                    font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+                })
+            }
+        } else {
+            txt(mut v, "entry_text", "Loading...", ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            })
+        }
+    }
+}
+
+priv fn draw_compare_picker(mut v: ui.View<Msg>, m: Model, pal: Palette) {
+    v.col("compare_picker", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 } }) { mut v =>
+        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_style(mut v, pal, 999.0) }
+        v.field("cmp_filter", "Search translations", m.compare_filter, spec, |move f| Msg.CompareFilterChanged { filter: move f })
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.CompareFilterChanged { filter: m.compare_filter.clone() })
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.CompareFilterChanged { filter: m.compare_filter.clone() })
+        v.scroll("cmp_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 } }) { mut v =>
+            v.col("cmp_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let shown: u64 = 0u64
+                for i in 0..m.catalog.len() {
+                    let .Some(t) = m.catalog.get_view(i) else { continue }
+                    if !contains_ci(t.abbr, m.compare_filter) && !contains_ci(t.name, m.compare_filter) { continue }
+                    shown += 1u64
+                    let selected = compare_visible(m, t.abbr)
+                    let label = if selected { "${t.abbr}  ${t.name}  ✓" } else { "${t.abbr}  ${t.name}" }
+                    list_row_btn(mut v, "cmp$i", label, selected, pal, Msg.ToggleCompareAbbr { abbr: t.abbr.clone() })
+                }
+                if shown == 0u64 {
+                    txt(mut v, "cmp_empty", "No translations found.", ui.Style {
+                        color: .Some(pal.muted)
+                        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                        pad: ui.Insets.all(10.0)
+                    })
+                }
+            }
+        }
+        v.row("cmp_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            txt_box(mut v, "cmp_count", "${compare_count(m)} of ${m.catalog.len()} selected", .Fill, .Hug, ui.Style {
+                color: .Some(pal.muted)
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+            })
+            small_chip(mut v, "cmp_all", "Show all", false, pal, Msg.CompareShowAll)
+            small_chip(mut v, "cmp_clear", "Clear", false, pal, Msg.CompareClear)
+        }
+    }
+}
+
+/// Paint one reader frame from the model. See the file doc for the
+/// controller contract and the toolkit limits that shape this layout.
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let pal = palette(m.theme)
+    let vp = v.vp()
+    let vw = if vp.w > 0.0 { vp.w } else { 1180.0 }
+    let vh = if vp.h > 0.0 { vp.h } else { 760.0 }
+    let narrow = vw < 900.0
+    let very_narrow = vw < 640.0
+    let book_btn_w = v.measure_text("${book_button_label(m)} ▾", ui.Font.aligned(14.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)) + 30.0
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg), color: .Some(pal.text) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("main", ui.Box.fill()) { mut v =>
+            v.key(ui.KeyIn.Left, ui.Mods {}, Msg.PrevChapter)
+            v.key(ui.KeyIn.Right, ui.Mods {}, Msg.NextChapter)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapePressed)
+            draw_header(mut v, m, pal, narrow, very_narrow, vw)
+            divider_h(mut v, "div_head", pal)
+            draw_toolbar(mut v, m, pal, very_narrow)
+            divider_h(mut v, "div_tool", pal)
+            draw_reading(mut v, m, pal, vw)
+            draw_footer(mut v, m, pal)
+        }
+        if m.search_open {
+            draw_search_panel(mut v, m, pal, vw)
+        }
+        if m.open_panel == Panel.BookChapter {
+            draw_book_panel(mut v, m, pal, vw)
+        } else if m.open_panel == Panel.Version {
+            draw_version_panel(mut v, m, pal, vw, book_btn_w)
+        } else if m.open_panel == Panel.Settings {
+            draw_settings_panel(mut v, m, pal, vw, vh)
+        }
+        if m.compare_open {
+            draw_compare_sheet(mut v, m, pal, vw)
+        }
+    }
+}

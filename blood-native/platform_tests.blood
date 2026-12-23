@@ -1,0 +1,23 @@
+namespace bibleapp.platform
+
+test "data folder preference is explicit, then next to the executable, then cwd" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("bible-paths")?
+        defer d.close_quiet()
+        let sibling = std.path.join(d.path(), "bibles")
+        let executable = std.path.join(d.path(), "bible-app-blood")
+        assert resolve_data("/selected/corpus", executable) == "/selected/corpus"
+        assert resolve_data("", executable) == "bibles"
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.write_text(std.path.join(sibling, "index.json"), "[]")?
+        assert resolve_data("", executable) == sibling
+    }
+}
+
+test "a playback request preserves the input including selected text and speed" {
+    let req = AudioJob { voice: "af_heart", speed: 1.1, verses: ["A single selected fragment."] }
+    let restore = std.json.decode<AudioJob>(std.json.encode(req))?
+    assert restore.voice == "af_heart"
+    assert restore.speed == 1.1
+    assert restore.verses[0] == "A single selected fragment."
+}

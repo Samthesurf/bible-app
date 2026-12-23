@@ -1,0 +1,9 @@
+Package {
+    name: "bibleapp"
+    entry: "bibleapp.main"
+    test_caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true },
+    ]
+}

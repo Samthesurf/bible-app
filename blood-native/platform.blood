@@ -1,0 +1,113 @@
+namespace bibleapp.platform
+
+@derive(std.Json)
+pub struct AudioJob {
+    pub voice: str,
+    pub speed: f64,
+    pub verses: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct AudioProgress {
+    pub status: str = "loading",
+    pub index: u64 = 0,
+    pub source: str = "",
+    pub message: str = "",
+}
+
+@derive(std.Json)
+pub struct AudioInfo {
+    pub available: bool = false,
+    pub cached: u64 = 0,
+    pub source: str = "",
+    pub message: str = "",
+}
+
+pub fn executable() -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => "" }
+    if !path.is_empty() { return path }
+    let .Some(args) = std.os.argv0_bytes() else { return "." }
+    args.to_str() catch { std.Malformed { .. } => "." }
+}
+
+pub fn resolve_data(explicit_path: str, bin: str) -> str needs { std.sys.Fs } {
+    if !explicit_path.is_empty() { return explicit_path.clone() }
+    let base = std.path.parent(bin) catch { NotFound {} => "." }
+    let candidate = std.path.join(base, "bibles")
+    if std.sys.Fs.exists(std.path.join(candidate, "index.json")) ?? false { return candidate }
+    "bibles"
+}
+
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    resolve_data(std.sys.Env.var("BIBLE_DATA_DIR") ?? "", executable())
+}
+
+pub fn assets() -> str needs { std.sys.Env, std.sys.Fs } {
+    let chosen = std.sys.Env.var("BIBLE_BLOOD_ASSETS") ?? ""
+    if !chosen.is_empty() { return chosen }
+    std.path.parent(executable()) catch { NotFound {} => "." }
+}
+
+pub fn private_run_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let base = if !root.is_empty() {
+        root.clone()
+    } else {
+        let xdg = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if !xdg.is_empty() { xdg } else { std.path.join(std.sys.Env.var("HOME") ?? ".", ".cache") }
+    }
+    std.sys.Fs.make_dir_all(base)?
+    let pid = std.sys.Process.pid()
+    let stamp = std.sys.Clock.now()
+    let dir = std.path.join(base, "bible-app-blood-$pid-$stamp")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    dir
+}
+
+fn worker(assets: str, action: str) -> std.sys.Command {
+    let cmd = std.sys.command("python3")
+    let script = std.path.join(assets, "audio_worker.py")
+    cmd.args = ["-I", move script, action.clone()]
+    cmd
+}
+
+pub fn audio_info(assets: str) -> AudioInfo needs { std.sys.Process } {
+    let cmd = worker(assets, "status")
+    cmd.timeout_ns = 2_500_000_000
+    try {
+        let result = std.sys.Process.run(cmd)?
+        std.json.decode<AudioInfo>(result.stdout)?
+    } catch {
+        std.sys.IoError { .. } => AudioInfo { message: "Audio is not configured" },
+        std.sys.Nonzero { .. } => AudioInfo { message: "Audio is not configured" },
+        std.json.Bad { .. } => AudioInfo { message: "Audio is not configured" },
+    }
+}
+
+pub fn audio_start(assets: str, dir: str, job: AudioJob) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let request = std.path.join(dir, "job.json")
+    let progress = std.path.join(dir, "progress.json")
+    let _ = try std.sys.Fs.remove(progress)
+    std.sys.write_text(request, std.json.encode(job))?
+    let cmd = worker(assets, "play")
+    cmd.args.push(move request)
+    cmd.args.push(move progress)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+pub fn audio_progress(dir: str) -> AudioProgress needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_text(std.path.join(dir, "progress.json"))?
+        std.json.decode<AudioProgress>(raw)?
+    } catch {
+        std.sys.IoError { .. } => AudioProgress {},
+        std.Malformed { .. } => AudioProgress {},
+        std.json.Bad { .. } => AudioProgress {},
+    }
+}
+
+pub fn clean_run_dir(dir: str) needs { std.sys.Fs } {
+    if !dir.is_empty() { let _ = try std.sys.Fs.remove_tree(dir) }
+}

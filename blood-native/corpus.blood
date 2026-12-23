@@ -1,0 +1,606 @@
+/// Bible corpus layer for the native app: typed catalog and translation
+/// JSON, safe chapter and verse access, book-name resolution across
+/// editions, substring search, verse comparison data, and display cleanup.
+///
+/// This module is pure. It never touches the filesystem, so reading files
+/// stays outside rendering and outside this layer. The controller reads a
+/// file to `str`, calls `decode_catalog` or `decode_translation` here, and
+/// keeps the parsed value. Keeping I/O outside render also keeps every
+/// function below usable from tests with small synthetic fixtures.
+///
+/// Suggested sticky cache on the controller side, kept out of this module
+/// on purpose: hold a `Map<str, Translation>` keyed by canonical
+/// abbreviation, plus the current abbreviation. On a request, reuse the
+/// cached parsed translation when the abbreviation matches, otherwise
+/// read, decode, store, and continue. That mirrors the original loader,
+/// which parses each file at most once per session. A passive holder type
+/// could live here later if the controller wants one, but a map owned by
+/// the controller avoids forcing a cache policy into the corpus layer.
+///
+/// Null and omitted fields: the real corpus has no null or omitted fields
+/// in any of the 56 files, verified by a full scan. Declared defaults
+/// below (`= ""`, `= 0`, `= []`) make omitted keys decode to empty values.
+/// An explicit JSON `null` for a plain `str`, `u64`, or `Vec` field is
+/// rejected by `std.json.decode` as `std.json.Bad`, matching the strict
+/// derive contract. If a future corpus file needs nullable fields, switch
+/// that field to `Option` at the schema boundary rather than silently
+/// accepting nulls here.
+namespace bibleapp.corpus;
+
+/// Default cap for search hits when the caller passes `0`, matching the
+/// original loader default of 50.
+pub const DEFAULT_MAX_SEARCH_HITS: u64 = 50;
+
+/// One row of the catalog file `index.json`.
+@derive(std.Json, std.Eq)
+pub struct CatalogEntry {
+    pub abbr: str = "",
+    pub name: str = "",
+    pub copyright: str = "",
+    pub books: u64 = 0,
+    pub chapters: u64 = 0,
+    pub verses: u64 = 0,
+}
+
+/// One book inside a parsed translation. `chapters[c][v]` is verse `v`
+/// (zero based) of chapter `c` (zero based). Verse text is the original
+/// stored text, footnote markers included. Use `clean_verse_text` only
+/// for display or speech.
+@derive(std.Json, std.Eq)
+pub struct Book {
+    pub name: str = "",
+    pub chapters: Vec<Vec<str>> = [],
+}
+
+/// One fully parsed translation file (`<ABBR>.json`).
+@derive(std.Json, std.Eq)
+pub struct Translation {
+    pub abbr: str = "",
+    pub name: str = "",
+    pub copyright: str = "",
+    pub books: Vec<Book> = [],
+}
+
+/// One row of a book list: a book name and how many chapters it has here.
+@derive(std.Eq)
+pub struct BookMeta {
+    pub name: str,
+    pub chapter_count: u64,
+}
+
+/// Full data for one chapter, mirroring the original chapter payload.
+/// Indices are zero based; `chapter_number` is one based.
+@derive(std.Eq)
+pub struct ChapterData {
+    pub abbr: str,
+    pub book_name: str,
+    pub book_index: u64,
+    pub chapter_index: u64,
+    pub chapter_number: u64,
+    pub total_chapters: u64,
+    pub verses: Vec<str>,
+    pub copyright: str,
+    pub translation_name: str,
+}
+
+/// One search hit. `text` is the original stored verse text, uncleaned.
+@derive(std.Eq)
+pub struct SearchResult {
+    pub book_index: u64,
+    pub chapter_index: u64,
+    pub verse_index: u64,
+    pub reference: str,
+    pub text: str,
+}
+
+/// One translation entry for a verse comparison view. `text` is the
+/// original stored verse text, or empty when the verse is out of range
+/// for this translation. Copyright always comes from this translation.
+@derive(std.Eq)
+pub struct CompareEntry {
+    pub abbr: str,
+    pub name: str,
+    pub copyright: str,
+    pub text: str,
+}
+
+/// A verse address captured by book name, so it can be resolved in any
+/// other translation without assuming book positions agree. Capture one
+/// from a source translation with `Translation.verse_ref`, then resolve
+/// it in each target with `Translation.resolve_verse_ref` or
+/// `Translation.resolve_chapter_ref`. A partial edition that lacks the
+/// book resolves to `None`, never to whatever book sits at that position.
+@derive(std.Eq)
+pub struct VerseRef {
+    pub book_name: str,
+    pub chapter_index: u64,
+    pub verse_index: u64,
+}
+
+/// Decode the catalog JSON (a top level array of entries).
+pub fn decode_catalog(src: str) -> Vec<CatalogEntry> fails { std.json.Bad } {
+    std.json.decode<Vec<CatalogEntry>>(src)?
+}
+
+/// Decode one whole translation JSON document.
+pub fn decode_translation(src: str) -> Translation fails { std.json.Bad } {
+    std.json.decode<Translation>(src)?
+}
+
+/// Find a catalog entry by abbreviation. The abbreviation is trimmed and
+/// matched ignoring ASCII case. Returns a clone of the entry.
+pub fn find_in_catalog(catalog: [CatalogEntry], abbr: str) -> Option<CatalogEntry> {
+    let want: str = std.text.ascii_upper_str(std.text.trim(abbr))
+    if want.is_empty() {
+        return .None
+    }
+    for i in 0..catalog.len() {
+        let entry: view CatalogEntry = catalog[i]
+        if std.text.eq_ignore_ascii_case(entry.abbr, want) {
+            return .Some(entry.to_owned())
+        }
+    }
+    .None
+}
+
+/// The 56 canonical abbreviations in the bundled corpus, in catalog order.
+pub fn allowed_abbrs() -> Vec<str> {
+    [
+        "AKJV", "AMP", "AMPC", "ASV", "BRG", "CEB", "CEV", "CJB", "CSB",
+        "DARBY", "DLNT", "DRA", "EHV", "ERV", "ESV", "ESVUK", "EXB", "GNT",
+        "GNV", "GW", "HCSB", "ICB", "ISV", "JUB", "KJ21", "KJV", "LEB",
+        "MEV", "MOUNCE", "MSG", "NABRE", "NASB", "NCV", "NET", "NIRV",
+        "NIV", "NIVUK", "NKJV", "NLT", "NLV", "NMB", "NOG", "NRSV", "NTE",
+        "PHILLIPS", "RGT", "RSV", "RSVCE", "TLB", "TLV", "TPT", "VOICE",
+        "WE", "WEB", "WYC", "YLT",
+    ]
+}
+
+/// Canonical form of an abbreviation: trimmed and uppercased, but only
+/// when the result is on the allowlist. Anything else, including path
+/// separators, dots, spaces inside the name, and unknown abbreviations,
+/// is `None`. This is the single gate before building a file path.
+pub fn normalize_abbr(abbr: str) -> Option<str> {
+    let want: str = std.text.ascii_upper_str(std.text.trim(abbr))
+    if want.is_empty() {
+        return .None
+    }
+    let allowed: Vec<str> = allowed_abbrs()
+    for i in 0..allowed.len() {
+        if allowed[i] == want {
+            return .Some(want)
+        }
+    }
+    .None
+}
+
+/// Whether an abbreviation is allowed for building a corpus file path.
+pub fn is_allowed_abbr(abbr: str) -> bool {
+    match normalize_abbr(abbr) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// File name for a translation, for example `KJV.json`. `None` when the
+/// abbreviation is not allowed, so callers can never escape the corpus
+/// directory through a crafted abbreviation.
+pub fn translation_file_name(abbr: str) -> Option<str> {
+    match normalize_abbr(abbr) {
+        .Some(canon) => .Some("${canon}.json"),
+        .None => .None,
+    }
+}
+
+/// Full path of a translation file under `dir`. `None` when the
+/// abbreviation is not allowed. The corpus directory itself is chosen by
+/// the caller; only the file name is built here.
+pub fn translation_path(dir: str, abbr: str) -> Option<str> {
+    match translation_file_name(abbr) {
+        .Some(file) => .Some(std.path.join(dir, file)),
+        .None => .None,
+    }
+}
+
+/// Full path of the catalog file `index.json` under `dir`.
+pub fn catalog_path(dir: str) -> str {
+    std.path.join(dir, "index.json")
+}
+
+/// Human reference such as `Genesis 1:1` from zero based indices.
+pub fn reference(book_name: str, chapter_index: u64, verse_index: u64) -> str {
+    "${book_name} ${chapter_index + 1u64}:${verse_index + 1u64}"
+}
+
+/// Number of books in a translation. Real editions have 27, 31, 49, or
+/// 66 books, but this counts whatever was parsed.
+pub fn Translation.book_count(t: Translation) -> u64 {
+    t.books.len()
+}
+
+/// Number of chapters in one book, or `None` when the book index is out
+/// of range.
+pub fn Translation.chapter_count(t: Translation, book_index: u64) -> Option<u64> {
+    match t.books.get_view(book_index) {
+        .Some(book) => .Some(book.chapters.len()),
+        .None => .None,
+    }
+}
+
+/// Total chapter count across all books. This is a count of stored
+/// chapters, not a lookup, so it costs one pass over the book list.
+pub fn Translation.total_chapters(t: Translation) -> u64 {
+    let total: u64 = 0u64
+    for b in 0..t.books.len() {
+        total += t.books[b].chapters.len()
+    }
+    total
+}
+
+/// Total verse count across all books and chapters. Cost is one pass
+/// over every chapter list; it does not touch verse text.
+pub fn Translation.total_verses(t: Translation) -> u64 {
+    let total: u64 = 0u64
+    for b in 0..t.books.len() {
+        for c in 0..t.books[b].chapters.len() {
+            total += t.books[b].chapters[c].len()
+        }
+    }
+    total
+}
+
+/// Whether parsed counts agree with a catalog entry for this translation.
+pub fn Translation.matches_catalog(t: Translation, entry: CatalogEntry) -> bool {
+    t.book_count() == entry.books && t.total_chapters() == entry.chapters && t.total_verses() == entry.verses
+}
+
+/// Book list rows in stored order.
+pub fn Translation.book_metas(t: Translation) -> Vec<BookMeta> {
+    let out: Vec<BookMeta> = []
+    for b in 0..t.books.len() {
+        out.push(BookMeta { name: t.books[b].name.clone(), chapter_count: t.books[b].chapters.len() })
+    }
+    out
+}
+
+/// Index of a book by name, trimmed and ignoring ASCII case, or `None`
+/// when this edition does not contain the book. Names in the real corpus
+/// are spelled identically across editions, so name lookup is the safe
+/// way to carry a position between editions.
+pub fn Translation.book_index_by_name(t: Translation, name: str) -> Option<u64> {
+    let want: str = std.text.trim(name)
+    if want.is_empty() {
+        return .None
+    }
+    for b in 0..t.books.len() {
+        if std.text.eq_ignore_ascii_case(std.text.trim(t.books[b].name), want) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+/// Whether this edition contains a book with the given name.
+pub fn Translation.has_book(t: Translation, name: str) -> bool {
+    match t.book_index_by_name(name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn cloned_chapter(t: Translation, book_index: u64, chapter_index: u64) -> Option<ChapterData> {
+    if book_index >= t.books.len() {
+        return .None
+    }
+    if chapter_index >= t.books[book_index].chapters.len() {
+        return .None
+    }
+    let verses: Vec<str> = []
+    for v in 0..t.books[book_index].chapters[chapter_index].len() {
+        verses.push(t.books[book_index].chapters[chapter_index][v].clone())
+    }
+    .Some(ChapterData {
+        abbr: t.abbr.clone(),
+        book_name: t.books[book_index].name.clone(),
+        book_index,
+        chapter_index,
+        chapter_number: chapter_index + 1u64,
+        total_chapters: t.books[book_index].chapters.len(),
+        verses,
+        copyright: t.copyright.clone(),
+        translation_name: t.name.clone(),
+    })
+}
+
+/// Chapter at zero based book and chapter indices, or `None` when either
+/// index is out of range. Verse strings are cloned into the result, so
+/// the chapter stays valid after the translation is dropped. Cloning a
+/// whole chapter costs one string copy per verse.
+pub fn Translation.chapter(t: Translation, book_index: u64, chapter_index: u64) -> Option<ChapterData> {
+    cloned_chapter(t, book_index, chapter_index)
+}
+
+/// Chapter by book name and zero based chapter index, or `None` when the
+/// book is absent from this edition or the chapter is out of range.
+pub fn Translation.chapter_by_name(t: Translation, book_name: str, chapter_index: u64) -> Option<ChapterData> {
+    match t.book_index_by_name(book_name) {
+        .Some(b) => t.chapter(b, chapter_index),
+        .None => .None,
+    }
+}
+
+/// Original verse text at zero based indices, or `None` when out of
+/// range. The text is returned exactly as stored, markers included.
+pub fn Translation.verse(t: Translation, book_index: u64, chapter_index: u64, verse_index: u64) -> Option<str> {
+    if book_index >= t.books.len() {
+        return .None
+    }
+    if chapter_index >= t.books[book_index].chapters.len() {
+        return .None
+    }
+    if verse_index >= t.books[book_index].chapters[chapter_index].len() {
+        return .None
+    }
+    .Some(t.books[book_index].chapters[chapter_index][verse_index].clone())
+}
+
+/// Original verse text by book name, or `None` when the book is absent
+/// from this edition or any index is out of range.
+pub fn Translation.verse_by_name(t: Translation, book_name: str, chapter_index: u64, verse_index: u64) -> Option<str> {
+    match t.book_index_by_name(book_name) {
+        .Some(b) => t.verse(b, chapter_index, verse_index),
+        .None => .None,
+    }
+}
+
+/// Following chapter in reading order: the next chapter of the same
+/// book, else the first chapter of the next book that has chapters,
+/// else `None` at the end of the translation or for invalid input.
+/// Books with zero chapters are skipped.
+pub fn Translation.next_chapter(t: Translation, book_index: u64, chapter_index: u64) -> Option<ChapterData> {
+    let here: Option<ChapterData> = t.chapter(book_index, chapter_index)
+    match here {
+        .Some(_) => {},
+        .None => return .None,
+    }
+    let count: u64 = match t.chapter_count(book_index) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if chapter_index + 1u64 < count {
+        return t.chapter(book_index, chapter_index + 1u64)
+    }
+    let b: u64 = book_index + 1u64
+    while b < t.book_count() {
+        let n: u64 = match t.chapter_count(b) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if n > 0u64 {
+            return t.chapter(b, 0u64)
+        }
+        b += 1u64
+    }
+    .None
+}
+
+/// Preceding chapter in reading order: the previous chapter of the same
+/// book, else the last chapter of the nearest earlier book that has
+/// chapters, else `None` at the start or for invalid input.
+pub fn Translation.prev_chapter(t: Translation, book_index: u64, chapter_index: u64) -> Option<ChapterData> {
+    let here: Option<ChapterData> = t.chapter(book_index, chapter_index)
+    match here {
+        .Some(_) => {},
+        .None => return .None,
+    }
+    if chapter_index > 0u64 {
+        return t.chapter(book_index, chapter_index - 1u64)
+    }
+    let b: u64 = book_index
+    while b > 0u64 {
+        let prev_book: u64 = b - 1u64
+        let n: u64 = match t.chapter_count(prev_book) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if n > 0u64 {
+            return t.chapter(prev_book, n - 1u64)
+        }
+        b = prev_book
+    }
+    .None
+}
+
+/// Case-insensitive substring search over original verse text, in book,
+/// chapter, and verse order. The query is trimmed first; an empty query
+/// returns no hits. `max_hits` of `0` means `DEFAULT_MAX_SEARCH_HITS`
+/// (50), as in the original loader. Search stops as soon as the cap is
+/// reached, so a capped search may not scan the whole translation.
+///
+/// Efficiency caveat: matching lowercases the query once and each scanned
+/// verse once with Unicode simple folding, mirroring the original
+/// `ToLower` behavior. A full no-hit scan therefore allocates one lowered
+/// copy per verse. A future ASCII fast path could use
+/// `std.text.find_fold_from` to avoid those copies, at the cost of
+/// missing non-ASCII case differences.
+pub fn Translation.search(t: Translation, query: str, max_hits: u64) -> Vec<SearchResult> {
+    let cap: u64 = if max_hits == 0u64 { DEFAULT_MAX_SEARCH_HITS } else { max_hits }
+    let needle: str = std.text.trim(query).lower()
+    let out: Vec<SearchResult> = []
+    if needle.is_empty() {
+        return out
+    }
+    for b in 0..t.books.len() {
+        for c in 0..t.books[b].chapters.len() {
+            for v in 0..t.books[b].chapters[c].len() {
+                if t.books[b].chapters[c][v].lower().contains(needle) {
+                    out.push(SearchResult {
+                        book_index: b,
+                        chapter_index: c,
+                        verse_index: v,
+                        reference: reference(t.books[b].name, c, v),
+                        text: t.books[b].chapters[c][v].clone(),
+                    })
+                    if out.len() >= cap {
+                        return out
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Comparison entry for one verse by zero based indices, mirroring the
+/// original single-verse fetch: abbreviation, name, and copyright always
+/// come from this translation, and out of range indices give empty text
+/// rather than an error. For cross-edition work prefer capturing a
+/// `VerseRef` and resolving by name, since positions differ between
+/// full and partial editions.
+pub fn Translation.compare_entry(t: Translation, book_index: u64, chapter_index: u64, verse_index: u64) -> CompareEntry {
+    let text: str = match t.verse(book_index, chapter_index, verse_index) {
+        .Some(s) => s,
+        .None => "",
+    }
+    CompareEntry { abbr: t.abbr.clone(), name: t.name.clone(), copyright: t.copyright.clone(), text }
+}
+
+/// Comparison entry by book name, or `None` when this edition lacks the
+/// book or the verse is out of range. Use this when missing text must be
+/// distinguishable from a stored empty verse.
+pub fn Translation.compare_entry_by_name(t: Translation, book_name: str, chapter_index: u64, verse_index: u64) -> Option<CompareEntry> {
+    match t.book_index_by_name(book_name) {
+        .Some(b) => {
+            let text: str = match t.verse(b, chapter_index, verse_index) {
+                .Some(s) => s,
+                .None => return .None,
+            }
+            .Some(CompareEntry { abbr: t.abbr.clone(), name: t.name.clone(), copyright: t.copyright.clone(), text })
+        },
+        .None => .None,
+    }
+}
+
+/// Capture a `VerseRef` from this translation at zero based indices, or
+/// `None` when out of range. The reference stores the book name, never
+/// the position, so it stays meaningful in other editions.
+pub fn Translation.verse_ref(t: Translation, book_index: u64, chapter_index: u64, verse_index: u64) -> Option<VerseRef> {
+    if book_index >= t.books.len() {
+        return .None
+    }
+    if chapter_index >= t.books[book_index].chapters.len() {
+        return .None
+    }
+    if verse_index >= t.books[book_index].chapters[chapter_index].len() {
+        return .None
+    }
+    .Some(VerseRef { book_name: t.books[book_index].name.clone(), chapter_index, verse_index })
+}
+
+/// Resolve a captured reference as a chapter in this translation, by
+/// book name. `None` when the book is absent here (partial edition) or
+/// the chapter is out of range. Never falls back to a positional match.
+pub fn Translation.resolve_chapter_ref(t: Translation, r: VerseRef) -> Option<ChapterData> {
+    t.chapter_by_name(r.book_name, r.chapter_index)
+}
+
+/// Resolve a captured reference as a comparison entry in this
+/// translation, by book name. `None` when the book is absent here
+/// (partial edition) or the verse is out of range. Never falls back to
+/// a positional match, which would show a different book in partial
+/// editions whose first book is not Genesis.
+pub fn Translation.resolve_verse_ref(t: Translation, r: VerseRef) -> Option<CompareEntry> {
+    t.compare_entry_by_name(r.book_name, r.chapter_index, r.verse_index)
+}
+
+priv fn is_lower_ascii(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_ws_ascii(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+/// Length of a footnote marker at `i` (`[a]` is 3, `[aa]` is 4), or 0.
+/// Only one or two lowercase ASCII letters inside brackets count, which
+/// keeps longer or mixed bracketed text intact.
+priv fn marker_len(src: [u8], i: u64, n: u64) -> u64 {
+    if i + 3u64 < n && is_lower_ascii(src[i + 1u64]) && is_lower_ascii(src[i + 2u64]) && src[i + 3u64] == 93u8 {
+        return 4u64
+    }
+    if i + 2u64 < n && is_lower_ascii(src[i + 1u64]) && src[i + 2u64] == 93u8 {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn remove_markers(src: [u8], n: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b == 91u8 {
+            let mlen: u64 = marker_len(src, i, n)
+            if mlen > 0u64 {
+                i += mlen
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn collapse_ws(src: [u8], n: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if is_ws_ascii(b) {
+            let j: u64 = i + 1u64
+            while j < n && is_ws_ascii(src[j]) {
+                j += 1u64
+            }
+            if j - i >= 2u64 {
+                out.push_byte(32u8)
+            } else {
+                out.push_byte(b)
+            }
+            i = j
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Display cleanup matching the original `cleanVerseText`: remove
+/// bracketed footnote markers of one or two lowercase letters (`[a]`,
+/// `[aa]`), collapse runs of two or more whitespace characters to one
+/// space, then trim. Longer or mixed bracketed content such as `[abc]`,
+/// `[A]`, `[a1]`, and editorial sentences in brackets are preserved.
+/// Stored text is never changed by this function; call it only where a
+/// cleaned copy is needed for display or speech.
+///
+/// Whitespace here is ASCII whitespace. The original JavaScript pattern
+/// also treated a few Unicode spaces as whitespace; corpus verses use
+/// plain spaces, so the difference does not arise in practice. Scanning
+/// is byte based, which is safe here because markers and whitespace are
+/// ASCII and removing ASCII bytes from valid UTF-8 keeps it valid.
+pub fn clean_verse_text(text: str) -> str {
+    let src: [u8] = text
+    let stripped: std.bytes.Bytes = remove_markers(src, src.len)
+    let stripped_view: [u8] = stripped.view_of()
+    let collapsed: std.bytes.Bytes = collapse_ws(stripped_view, stripped_view.len)
+    let made: str = try {
+        collapsed.to_str()?
+    } catch {
+        std.Malformed { .. } => text.clone()
+    }
+    std.text.trim(made)
+}

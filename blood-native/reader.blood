@@ -1,0 +1,463 @@
+namespace bibleapp
+
+struct State {
+    model: bibleapp.view.Model = bibleapp.view.Model {}
+    dir: str
+    config: str
+    assets_dir: str
+    cache: Map<str, bibleapp.corpus.Translation> = Map.new()
+    cache_order: Vec<str> = []
+    last_parallel: str = "translations"
+    search_epoch: u64 = 0
+    compare_book: str = ""
+    compare_chapter: u64 = 0
+    compare_verse: u64 = 0
+    compare_next: u64 = 0
+    copy_text: Option<str> = .None
+    pending_text_hit: Option<bibleapp.view.TextHit> = .None
+    audio_job: Option<bibleapp.platform.AudioJob> = .None
+    stop_audio: bool = false
+    audio_probed: bool = false
+    audio_abbr: str = ""
+    audio_book: str = ""
+    audio_chapter: u64 = 0
+    audio_start: u64 = 0
+    audio_column: bibleapp.view.Column = .Primary
+}
+
+fn hydrate(mut s: State, p: bibleapp.prefs.Prefs) {
+    s.model.translation_abbr = p.translation_abbr.clone()
+    s.model.book_index = p.book_index.to_u64()
+    s.model.chapter_index = p.chapter_index.to_u64()
+    s.model.secondary_abbr = p.secondary_abbr.clone() ?? "NKJV"
+    s.model.secondary_book_index = p.secondary_book_index.to_u64()
+    s.model.secondary_chapter_index = p.secondary_chapter_index.to_u64()
+    s.model.theme = match p.theme { "dark" => .Dark, "sepia" => .Sepia, _ => .Light }
+    s.model.font_size = p.font_size.to_f32()
+    s.model.line_height = p.line_height.to_f32()
+    s.model.tts_voice = p.tts_voice.clone()
+    s.model.tts_speed = p.tts_speed.to_f32()
+    s.model.compare_selected = p.compare_selected_abbrs.clone()
+    s.last_parallel = p.parallel_mode.clone()
+}
+
+fn snapshot(s: State) -> bibleapp.prefs.Prefs {
+    let m = s.model
+    let theme = match m.theme { .Light => "light", .Sepia => "sepia", .Dark => "dark" }
+    bibleapp.prefs.Prefs {
+        translation_abbr: m.translation_abbr.clone(), book_index: m.book_index.to_i64(), chapter_index: m.chapter_index.to_i64(),
+        secondary_abbr: .Some(m.secondary_abbr.clone()), secondary_book_index: m.secondary_book_index.to_i64(),
+        secondary_chapter_index: m.secondary_chapter_index.to_i64(), parallel_mode: s.last_parallel.clone(),
+        theme, font_size: m.font_size.to_f64(), line_height: ((m.line_height * 100.0 + 0.5).to_i64()).to_f64() / 100.0,
+        tts_voice: m.tts_voice.clone(), tts_speed: speed_value(m.tts_speed), compare_selected_abbrs: m.compare_selected.clone(),
+    }
+}
+
+fn persist(mut s: State) needs { std.sys.Fs } {
+    if s.model.chapter.is_none() { return }
+    match (try bibleapp.prefs.save(s.config, snapshot(s))) {
+        .Err(e) => { s.model.status = e.message() },
+        .Ok(_) => {},
+    }
+}
+
+fn speed_value(x: f32) -> f64 { ((x * 10.0 + 0.5).to_i64()).to_f64() / 10.0 }
+
+fn voices() -> Vec<bibleapp.view.Voice> {
+    [
+        bibleapp.view.Voice { id: "af_heart", name: "Heart", group: "American Female" },
+        bibleapp.view.Voice { id: "af_bella", name: "Bella", group: "American Female" },
+        bibleapp.view.Voice { id: "af_nicole", name: "Nicole", group: "American Female" },
+        bibleapp.view.Voice { id: "af_sarah", name: "Sarah", group: "American Female" },
+        bibleapp.view.Voice { id: "af_sky", name: "Sky", group: "American Female" },
+        bibleapp.view.Voice { id: "am_adam", name: "Adam", group: "American Male" },
+        bibleapp.view.Voice { id: "am_michael", name: "Michael", group: "American Male" },
+        bibleapp.view.Voice { id: "am_liam", name: "Liam", group: "American Male" },
+        bibleapp.view.Voice { id: "am_echo", name: "Echo", group: "American Male" },
+        bibleapp.view.Voice { id: "bf_emma", name: "Emma", group: "British Female" },
+        bibleapp.view.Voice { id: "bf_isabella", name: "Isabella", group: "British Female" },
+        bibleapp.view.Voice { id: "bm_george", name: "George", group: "British Male" },
+        bibleapp.view.Voice { id: "bm_fable", name: "Fable", group: "British Male" },
+        bibleapp.view.Voice { id: "bm_lewis", name: "Lewis", group: "British Male" },
+    ]
+}
+
+fn initialize(dir: str, config: str, assets_dir: str) -> State needs { std.sys.Fs, std.sys.Env } {
+    let s = State { dir: dir.clone(), config: config.clone(), assets_dir: assets_dir.clone() }
+    match (try bibleapp.prefs.load_or_import(config)) {
+        .Ok(p) => { hydrate(mut s, p) },
+        .Err(e) => { s.model.status = e.message() },
+    }
+    s.model.voices = voices()
+    let catalog = try {
+        let raw = std.sys.Fs.read_text(bibleapp.corpus.catalog_path(dir))?
+        bibleapp.corpus.decode_catalog(raw)?
+    } catch {
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+        std.json.Bad { .. } => [],
+    }
+    for c in catalog {
+        if bibleapp.corpus.is_allowed_abbr(c.abbr) {
+            s.model.catalog.push(bibleapp.view.Translation {
+                abbr: c.abbr.clone(), name: c.name.clone(), copyright: c.copyright.clone(),
+                books: c.books, chapters: c.chapters, verses: c.verses,
+            })
+        }
+    }
+    if s.model.catalog.is_empty() {
+        s.model.error = "Bible data unavailable at $dir. Set BIBLE_DATA_DIR to your bibles folder."
+        return s
+    }
+    if !in_catalog(s.model, s.model.translation_abbr) {
+        s.model.translation_abbr = if in_catalog(s.model, "KJV") { "KJV" } else { s.model.catalog[0].abbr.clone() }
+    }
+    refresh_primary(mut s)
+    s
+}
+
+fn in_catalog(m: bibleapp.view.Model, abbr: str) -> bool {
+    for t in m.catalog { if t.abbr == abbr { return true } }
+    false
+}
+
+fn read_translation(dir: str, abbr: str) -> Option<bibleapp.corpus.Translation> needs { std.sys.Fs } {
+    let .Some(path) = bibleapp.corpus.translation_path(dir, abbr) else { return .None }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let t = bibleapp.corpus.decode_translation(text)?
+        if t.abbr == abbr && !t.books.is_empty() { .Some(move t) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn load_translation(mut s: State, abbr: str) -> bool needs { std.sys.Fs } {
+    let limit = 4u64
+    if !s.cache.contains(abbr) {
+        let .Some(t) = read_translation(s.dir, abbr) else { return false }
+        s.cache.insert(abbr.clone(), move t)
+    }
+    let order = std.mem.replace(mut s.cache_order, [])
+    for a in move order {
+        if a != abbr { s.cache_order.push(move a) }
+    }
+    if s.cache_order.len() >= limit {
+        if (try s.cache_order.remove(0u64)) is .Ok(old) { let _ = s.cache.remove(old) }
+    }
+    s.cache_order.push(abbr.clone())
+    true
+}
+
+fn chapter_view(move src: bibleapp.corpus.ChapterData) -> bibleapp.view.Chapter {
+    let bibleapp.corpus.ChapterData { abbr, book_name, book_index: _, chapter_index: _, chapter_number, total_chapters: _, verses, copyright, translation_name } = move src
+    bibleapp.view.Chapter { book_name: move book_name, chapter_number, translation_abbr: move abbr, translation_name: move translation_name, copyright: move copyright, verses: move verses }
+}
+
+fn refresh_primary(mut s: State) needs { std.sys.Fs } {
+    let abbr = s.model.translation_abbr.clone()
+    if !load_translation(mut s, abbr) {
+        s.model.error = "Could not load $abbr from ${s.dir}."
+        s.model.books.clear()
+        s.model.chapter = .None
+        s.model.secondary_chapter = .None
+        return
+    }
+    let .Some(t) = s.cache.get_view(abbr) else { return }
+    let books: Vec<bibleapp.view.Book> = []
+    for b in t.books { books.push(bibleapp.view.Book { name: b.name.clone(), chapter_count: b.chapters.len() }) }
+    let book = if s.model.book_index >= t.books.len() { 0u64 } else { s.model.book_index }
+    let count = t.chapter_count(book) ?? 0u64
+    let chapter = if s.model.chapter_index >= count { 0u64 } else { s.model.chapter_index }
+    let c = t.chapter(book, chapter).map(chapter_view)
+    s.model.books = move books
+    s.model.book_index = book
+    s.model.chapter_index = chapter
+    s.model.picker_book = book
+    s.model.chapter = move c
+    s.model.error = if s.model.chapter.is_none() { "That chapter is not available." } else { "" }
+    // The UI keeps scroll state by node key. Give each new passage a fresh viewport.
+    s.model.scroll_generation += 1u64
+    s.model.text_selection = .None
+    s.model.sel_start = .None
+    s.model.sel_end = .None
+    s.model.playing_verse = .None
+    s.model.playing_secondary_verse = .None
+    refresh_secondary(mut s)
+}
+
+fn refresh_secondary(mut s: State) needs { std.sys.Fs } {
+    s.model.text_selection = .None
+    s.model.secondary_chapter = .None
+    if s.model.mode == bibleapp.view.ViewMode.Single { return }
+    if s.model.mode == bibleapp.view.ViewMode.Chapters {
+        let .Some(t) = s.cache.get_view(s.model.translation_abbr) else { return }
+        let book = if s.model.secondary_book_index >= t.books.len() { 0u64 } else { s.model.secondary_book_index }
+        let c = t.chapter_count(book) ?? 0u64
+        let chap = if s.model.secondary_chapter_index >= c { 0u64 } else { s.model.secondary_chapter_index }
+        s.model.secondary_book_index = book
+        s.model.secondary_chapter_index = chap
+        s.model.secondary_picker_book = book
+        s.model.secondary_chapter = t.chapter(book, chap).map(chapter_view)
+        return
+    }
+    let a = s.model.secondary_abbr.clone()
+    if !load_translation(mut s, a) { return }
+    let .Some(t) = s.cache.get_view(a) else { return }
+    let .Some(primary) = s.model.chapter else { return }
+    s.model.secondary_chapter = t.chapter_by_name(primary.book_name, s.model.chapter_index).map(chapter_view)
+}
+
+fn navigate(mut s: State, book: u64, chap: u64) needs { std.sys.Fs } {
+    s.model.book_index = book
+    s.model.chapter_index = chap
+    refresh_primary(mut s)
+    persist(mut s)
+}
+
+fn step_chapter(mut s: State, backwards: bool, secondary: bool) needs { std.sys.Fs } {
+    if secondary && s.model.mode != bibleapp.view.ViewMode.Chapters { return }
+    let .Some(t) = s.cache.get_view(s.model.translation_abbr) else { return }
+    let b = if secondary { s.model.secondary_book_index } else { s.model.book_index }
+    let c = if secondary { s.model.secondary_chapter_index } else { s.model.chapter_index }
+    let next = if backwards { t.prev_chapter(b, c) } else { t.next_chapter(b, c) }
+    let .Some(dst) = next else { return }
+    if secondary {
+        s.model.secondary_book_index = dst.book_index
+        s.model.secondary_chapter_index = dst.chapter_index
+        refresh_secondary(mut s)
+        persist(mut s)
+    } else { navigate(mut s, dst.book_index, dst.chapter_index) }
+}
+
+fn switch_translation(mut s: State, code: str) needs { std.sys.Fs } {
+    if code == s.model.translation_abbr || !in_catalog(s.model, code) { return }
+    if !load_translation(mut s, code) {
+        s.model.status = "Translation $code could not be loaded."
+        return
+    }
+    let old_book = match s.model.chapter { .Some(c) => c.book_name.clone(), .None => "" }
+    let .Some(t) = s.cache.get_view(code) else { return }
+    let mapped = t.book_index_by_name(old_book)
+    s.model.book_index = mapped ?? 0u64
+    if mapped.is_none() { s.model.chapter_index = 0u64 }
+    s.model.translation_abbr = code.clone()
+    s.model.search_open = false
+    s.model.search_query = ""
+    s.model.search_hits.clear()
+    s.search_epoch += 1u64
+    refresh_primary(mut s)
+    persist(mut s)
+}
+
+fn update_search(mut s: State) {
+    s.model.search_hits.clear()
+    s.model.search_searching = false
+    let .Some(t) = s.cache.get_view(s.model.translation_abbr) else { return }
+    for hit in t.search(s.model.search_query, 50u64) {
+        s.model.search_hits.push(bibleapp.view.SearchHit { book_index: hit.book_index, chapter_index: hit.chapter_index,
+            verse_index: hit.verse_index, reference: hit.reference.clone(), text: hit.text.clone() })
+    }
+}
+
+fn picked_chapter(s: State, column: bibleapp.view.Column) -> Option<bibleapp.view.Chapter> {
+    if column == bibleapp.view.Column.Primary { s.model.chapter.clone() } else { s.model.secondary_chapter.clone() }
+}
+
+fn open_compare(mut s: State, column: bibleapp.view.Column, verse: u64) {
+    let .Some(chap) = picked_chapter(s, column) else { return }
+    if verse >= chap.verses.len() { return }
+    s.model.compare_open = true
+    s.model.open_panel = .None
+    s.compare_book = chap.book_name.clone()
+    s.compare_chapter = chap.chapter_number - 1u64
+    s.compare_verse = verse
+    s.compare_next = 0u64
+    s.model.compare_current_abbr = chap.translation_abbr.clone()
+    s.model.compare_reference = bibleapp.corpus.reference(s.compare_book, s.compare_chapter, s.compare_verse)
+    s.model.compare_loading = true
+    s.model.compare_entries.clear()
+    for meta in s.model.catalog {
+        let current = meta.abbr == chap.translation_abbr
+        s.model.compare_entries.push(bibleapp.view.CompareEntry {
+            abbr: meta.abbr.clone(), name: meta.name.clone(), copyright: meta.copyright.clone(),
+            text: if current { chap.verses[verse].clone() } else { "" }, loaded: current,
+        })
+    }
+}
+
+fn compare_step(mut s: State) needs { std.sys.Fs } {
+    if !s.model.compare_open { s.model.compare_loading = false; return }
+    let end = std.num.min(s.compare_next + 3u64, s.model.compare_entries.len())
+    while s.compare_next < end {
+        let at = s.compare_next
+        let entry = s.model.compare_entries[at].clone()
+        if !entry.loaded {
+            if s.cache.get_view(entry.abbr) is .Some(t) {
+                entry.text = t.verse_by_name(s.compare_book, s.compare_chapter, s.compare_verse) ?? ""
+            } else if read_translation(s.dir, entry.abbr) is .Some(t) {
+                entry.text = t.verse_by_name(s.compare_book, s.compare_chapter, s.compare_verse) ?? ""
+            }
+        }
+        entry.loaded = true
+        let _ = try s.model.compare_entries.set(at, move entry)
+        s.compare_next += 1u64
+    }
+    s.model.compare_loading = s.compare_next < s.model.compare_entries.len()
+}
+
+fn enqueue_audio(mut s: State, column: bibleapp.view.Column, lo: u64, hi: u64, mode: bibleapp.view.Playback) {
+    if !s.model.tts_available { s.model.status = "Text-to-speech not configured. Install mpv and set up Kokoro."; return }
+    let .Some(chap) = picked_chapter(s, column) else { return }
+    if lo > hi || hi >= chap.verses.len() { return }
+    let parts: Vec<str> = []
+    for i in lo..=hi { parts.push(bibleapp.corpus.clean_verse_text(chap.verses[i])) }
+    let verses: Vec<str> = if mode == bibleapp.view.Playback.Selection { [std.text.join(parts, " ")] } else { move parts }
+    prepare_audio(mut s, chap, column, lo, mode, move verses)
+}
+
+fn selected_text(s: State) -> Option<str> {
+    let .Some(sel) = s.model.text_selection else { return .None }
+    let .Some(chap) = picked_chapter(s, sel.column) else { return .None }
+    let .Some(raw) = chap.verses.get_cloned(sel.verse) else { return .None }
+    let text = bibleapp.view.clean_verse_text(raw)
+    if !sel.ready || sel.start() >= sel.end() || sel.end() > text.len() { return .None }
+    let value = text[sel.start()..sel.end()].trim().clone()
+    if value.is_empty() { .None } else { .Some(move value) }
+}
+
+fn prepare_audio(mut s: State, chap: bibleapp.view.Chapter, column: bibleapp.view.Column,
+                 lo: u64, mode: bibleapp.view.Playback, move verses: Vec<str>) {
+    s.audio_job = .Some(bibleapp.platform.AudioJob { voice: s.model.tts_voice.clone(), speed: speed_value(s.model.tts_speed), verses: move verses })
+    s.audio_start = lo
+    s.audio_column = column
+    s.audio_abbr = chap.translation_abbr.clone()
+    s.audio_book = chap.book_name.clone()
+    s.audio_chapter = chap.chapter_number
+    s.model.status = ""
+    s.model.speaking = true
+    s.model.playback = mode
+    s.model.playing_verse = .None
+    s.model.playing_secondary_verse = .None
+}
+
+fn apply_text_hit(mut s: State, hit: bibleapp.view.TextHit, host: u64) needs { ui.WindowHost } {
+    let .Some(chap) = picked_chapter(s, hit.column) else { return }
+    let .Some(raw) = chap.verses.get_cloned(hit.verse) else { return }
+    let text = bibleapp.view.clean_verse_text(raw)
+    let lo = hit.line.start
+    let hi = hit.line.end
+    if lo > hi || hi > text.len() { return }
+    let field = ui.TextField {}
+    field.set(text[lo..hi].clone())
+    field.layout(host, ui.FieldFont { size: bibleapp.view.clamped_font_size(s.model), face: bibleapp.view.SERIF_FACE }, 16384.0)
+    let at = lo + field.hit(hit.x)
+    if hit.phase == bibleapp.view.TextPhase.Down {
+        s.model.text_selection = .Some(bibleapp.view.TextSelection { column: hit.column, verse: hit.verse, anchor: at, caret: at })
+        s.model.sel_start = .None
+        s.model.sel_end = .None
+    } else if s.model.text_selection is .Some(previous) && previous.column == hit.column && previous.verse == hit.verse {
+        let ready = hit.phase == bibleapp.view.TextPhase.Up
+        if ready && previous.anchor == at { s.model.text_selection = .None }
+        else { s.model.text_selection = .Some(bibleapp.view.TextSelection { caret: at, ready, ..previous }) }
+    }
+}
+
+fn reset_audio(mut s: State) {
+    s.model.speaking = false
+    s.model.playback = .Idle
+    s.model.playing_verse = .None
+    s.model.playing_secondary_verse = .None
+    s.model.sel_start = .None
+    s.model.sel_end = .None
+    s.audio_job = .None
+}
+
+fn update(mut s: State, move msg: bibleapp.view.Msg, mut cmds: ui.Cmds<bibleapp.view.Msg>) needs { std.sys.Fs } {
+    // Search submit must capture the result before the view clears its field.
+    if msg is bibleapp.view.Msg.SearchSubmit {
+        let i = s.model.search_active ?? 0u64
+        if s.model.search_hits.get_cloned(i) is .Some(hit) {
+            navigate(mut s, hit.book_index, hit.chapter_index)
+        }
+    }
+    let old_mode = s.model.mode
+    let old = std.mem.replace(mut s.model, bibleapp.view.Model {})
+    s.model = bibleapp.view.apply_ui(move old, msg)
+    if old_mode != s.model.mode { s.model.scroll_generation += 1u64 }
+    match move msg {
+        .PrevChapter => step_chapter(mut s, true, false),
+        .NextChapter => step_chapter(mut s, false, false),
+        .SecondaryPrevChapter => step_chapter(mut s, true, true),
+        .SecondaryNextChapter => step_chapter(mut s, false, true),
+        .Navigate { book, chapter } => navigate(mut s, book, chapter),
+        .SecondaryNavigate { book, chapter } => {
+            s.model.secondary_book_index = book
+            s.model.secondary_chapter_index = chapter
+            refresh_secondary(mut s)
+            persist(mut s)
+        },
+        .SelectTranslation { abbr } => switch_translation(mut s, abbr),
+        .SelectSecondaryTranslation { abbr } => {
+            if in_catalog(s.model, abbr) {
+                s.model.secondary_abbr = abbr.clone()
+                refresh_secondary(mut s)
+                persist(mut s)
+            }
+        },
+        .ModeChanged { mode } => {
+            if mode != bibleapp.view.ViewMode.Single {
+                s.last_parallel = if mode == bibleapp.view.ViewMode.Chapters { "chapters" } else { "translations" }
+            }
+            refresh_secondary(mut s)
+            persist(mut s)
+        },
+        .SearchChanged { query } => {
+            s.search_epoch += 1u64
+            s.model.search_hits.clear()
+            s.model.search_searching = query.trim().len() >= 2u64
+            s.model.search_open = s.model.search_searching
+            if s.model.search_searching {
+                cmds.after(std.time.Duration { ns: 300_000_000 }, .SearchReady { epoch: s.search_epoch })
+            }
+        },
+        .SearchReady { epoch } => {
+            if s.search_epoch == epoch && s.model.search_open { update_search(mut s) }
+        },
+        .SearchHitPressed { index } => {
+            if s.model.search_hits.get_cloned(index) is .Some(hit) { navigate(mut s, hit.book_index, hit.chapter_index) }
+        },
+        .OpenCompare { column, verse } => open_compare(mut s, column, verse),
+        .CompareStep => compare_step(mut s),
+        .CloseCompare => { s.model.compare_loading = false },
+        .ToggleCompareAbbr { .. } => {
+            if s.model.compare_selected is .Some(sel) && sel.len() == s.model.catalog.len() { s.model.compare_selected = .None }
+            persist(mut s)
+        },
+        .CompareShowAll | .CompareClear | .SetTheme { .. } | .SetFontSize { .. } | .SetLineHeight { .. } | .SetVoice { .. } | .SetTtsSpeed { .. } => persist(mut s),
+        .PlayChapter => {
+            let count = match s.model.chapter { .Some(c) => c.verses.len(), .None => 0u64 }
+            if count > 0u64 { enqueue_audio(mut s, .Primary, 0u64, count - 1u64, .Chapter) }
+        },
+        .PlayVerse { column, verse } => enqueue_audio(mut s, column, verse, verse, .Verse),
+        .PlaySelectionRange { column, start, end } => enqueue_audio(mut s, column, start, end, .Selection),
+        .TextPointer { target } => { s.pending_text_hit = .Some(target) },
+        .CopyTextSelection => { s.copy_text = selected_text(s) },
+        .PlayTextSelection => {
+            if s.model.tts_available && s.model.text_selection is .Some(sel) {
+                if selected_text(s) is .Some(text) && picked_chapter(s, sel.column) is .Some(ch) {
+                    prepare_audio(mut s, ch, sel.column, sel.verse, .Selection, [move text])
+                }
+            }
+        },
+        .StopPlayback => { s.stop_audio = true; reset_audio(mut s) },
+        .CopyVerse { column, verse } => {
+            let c = picked_chapter(s, column) ?? bibleapp.view.Chapter {}
+            if c.verses.get_cloned(verse) is .Some(text) { s.copy_text = .Some(bibleapp.corpus.clean_verse_text(text)) }
+        },
+        _ => {},
+    }
+    if !s.model.compare_open { s.model.compare_loading = false }
+}

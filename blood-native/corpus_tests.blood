@@ -1,0 +1,402 @@
+/// Tests for `corpus.blood`. Fixtures here are invented small texts, not corpus files.
+namespace bibleapp.corpus;
+
+priv fn sample_full() -> Translation {
+    let t: Translation = Translation {
+        abbr: "FULL",
+        name: "Full Synthetic",
+        copyright: "Synthetic license",
+        books: [
+            Book {
+                name: "Genesis",
+                chapters: [
+                    ["Alpha beginning [a] word.", "second verse here"],
+                    ["genesis chapter two"],
+                ],
+            },
+            Book {
+                name: "Exodus",
+                chapters: [["exodus one one"]],
+            },
+            Book {
+                name: "Matthew",
+                chapters: [["matthew alpha [aa]text.", "matthew second"]],
+            },
+        ],
+    }
+    t
+}
+
+priv fn sample_partial() -> Translation {
+    let t: Translation = Translation {
+        abbr: "PART",
+        name: "Partial Synthetic",
+        copyright: "Partial license",
+        books: [
+            Book {
+                name: "Matthew",
+                chapters: [["partial matthew alpha.", "partial second Alpha"]],
+            },
+            Book {
+                name: "Revelation",
+                chapters: [["revelation alpha end"]],
+            },
+        ],
+    }
+    t
+}
+
+priv fn opt_u64(o: Option<u64>) -> u64 {
+    match o {
+        .Some(v) => v,
+        .None => 9999u64,
+    }
+}
+
+priv fn opt_str(o: Option<str>) -> str {
+    match o {
+        .Some(v) => v.clone(),
+        .None => "<none>",
+    }
+}
+
+test "decode catalog json with all fields" {
+    let cat: Vec<CatalogEntry> = decode_catalog("[{\"abbr\":\"FULL\",\"name\":\"Full Synthetic\",\"copyright\":\"Synthetic license\",\"books\":3,\"chapters\":4,\"verses\":6},{\"abbr\":\"PART\",\"name\":\"Partial Synthetic\",\"copyright\":\"Partial license\",\"books\":2,\"chapters\":2,\"verses\":3}]")?
+    assert cat.len() == 2u64
+    assert cat[0].abbr == "FULL"
+    assert cat[0].name == "Full Synthetic"
+    assert cat[0].copyright == "Synthetic license"
+    assert cat[0].books == 3u64
+    assert cat[0].chapters == 4u64
+    assert cat[0].verses == 6u64
+    assert cat[1].abbr == "PART"
+    assert cat[1].books == 2u64
+}
+
+test "decode catalog omitted fields take defaults" {
+    let cat: Vec<CatalogEntry> = decode_catalog("[{\"abbr\":\"ONLY\"}]")?
+    assert cat.len() == 1u64
+    assert cat[0].abbr == "ONLY"
+    assert cat[0].name == ""
+    assert cat[0].copyright == ""
+    assert cat[0].books == 0u64
+    assert cat[0].chapters == 0u64
+    assert cat[0].verses == 0u64
+}
+
+test "decode translation json whole file shape" {
+    let src: str = "{\"abbr\":\"FULL\",\"name\":\"Full Synthetic\",\"copyright\":\"Synthetic license\",\"books\":[{\"name\":\"Genesis\",\"chapters\":[[\"Alpha beginning [a] word.\",\"second verse here\"],[\"genesis chapter two\"]]},{\"name\":\"Matthew\",\"chapters\":[[\"matthew alpha [aa]text.\"]]}]}"
+    let t: Translation = decode_translation(src)?
+    assert t.abbr == "FULL"
+    assert t.name == "Full Synthetic"
+    assert t.copyright == "Synthetic license"
+    assert t.book_count() == 2u64
+    assert t.total_chapters() == 3u64
+    assert t.total_verses() == 4u64
+    assert opt_str(t.verse_by_name("Genesis", 0u64, 0u64)) == "Alpha beginning [a] word."
+    assert t.books[1].name == "Matthew"
+}
+
+test "decode translation rejects malformed json" {
+    let bad: bool = try {
+        let t: Translation = decode_translation("{\"abbr\":}")?
+        t.abbr == "never"
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad
+}
+
+test "chapter access returns exact indices and metadata" {
+    let t: Translation = sample_full()
+    assert t.book_count() == 3u64
+    assert t.total_chapters() == 4u64
+    assert t.total_verses() == 6u64
+    assert t.chapter_count(0u64) == .Some(2u64)
+    assert t.chapter_count(9u64) == .None
+    let ch: ChapterData = match t.chapter(0u64, 1u64) {
+        .Some(c) => c,
+        .None => ChapterData { abbr: "", book_name: "", book_index: 0u64, chapter_index: 0u64, chapter_number: 0u64, total_chapters: 0u64, verses: [], copyright: "", translation_name: "" },
+    }
+    assert ch.abbr == "FULL"
+    assert ch.book_name == "Genesis"
+    assert ch.book_index == 0u64
+    assert ch.chapter_index == 1u64
+    assert ch.chapter_number == 2u64
+    assert ch.total_chapters == 2u64
+    assert ch.copyright == "Synthetic license"
+    assert ch.translation_name == "Full Synthetic"
+    assert ch.verses.len() == 1u64
+    assert ch.verses[0] == "genesis chapter two"
+}
+
+test "chapter and verse boundaries are safe none" {
+    let t: Translation = sample_full()
+    assert t.chapter(3u64, 0u64) == .None
+    assert t.chapter(0u64, 2u64) == .None
+    assert t.chapter(99u64, 99u64) == .None
+    assert t.verse(0u64, 0u64, 2u64) == .None
+    assert t.verse(0u64, 9u64, 0u64) == .None
+    assert t.verse(9u64, 0u64, 0u64) == .None
+    assert opt_str(t.verse(0u64, 0u64, 1u64)) == "second verse here"
+    let empty: Translation = Translation { abbr: "", name: "", copyright: "", books: [] }
+    assert empty.book_count() == 0u64
+    assert empty.total_chapters() == 0u64
+    assert empty.total_verses() == 0u64
+    assert empty.chapter(0u64, 0u64) == .None
+    assert empty.verse(0u64, 0u64, 0u64) == .None
+    assert empty.book_metas().len() == 0u64
+    assert empty.search("alpha", 0u64).len() == 0u64
+    assert empty.next_chapter(0u64, 0u64) == .None
+    assert empty.prev_chapter(0u64, 0u64) == .None
+}
+
+test "book metas and lookup by name" {
+    let t: Translation = sample_full()
+    let metas: Vec<BookMeta> = t.book_metas()
+    assert metas.len() == 3u64
+    assert metas[0].name == "Genesis"
+    assert metas[0].chapter_count == 2u64
+    assert metas[1].name == "Exodus"
+    assert metas[1].chapter_count == 1u64
+    assert metas[2].name == "Matthew"
+    assert opt_u64(t.book_index_by_name("Genesis")) == 0u64
+    assert opt_u64(t.book_index_by_name("Matthew")) == 2u64
+    assert opt_u64(t.book_index_by_name("matthew")) == 2u64
+    assert opt_u64(t.book_index_by_name("  Exodus  ")) == 1u64
+    assert t.book_index_by_name("Revelation") == .None
+    assert t.book_index_by_name("") == .None
+    assert t.has_book("Genesis")
+    assert !t.has_book("Psalm")
+    let partial: Translation = sample_partial()
+    assert partial.book_index_by_name("Genesis") == .None
+    assert opt_u64(partial.book_index_by_name("Matthew")) == 0u64
+}
+
+test "next and prev chapter navigation crosses book boundaries" {
+    let t: Translation = sample_full()
+    let next1: ChapterData = match t.next_chapter(0u64, 0u64) {
+        .Some(c) => c,
+        .None => ChapterData { abbr: "", book_name: "", book_index: 0u64, chapter_index: 0u64, chapter_number: 0u64, total_chapters: 0u64, verses: [], copyright: "", translation_name: "" },
+    }
+    assert next1.book_name == "Genesis"
+    assert next1.chapter_index == 1u64
+    let next2: ChapterData = match t.next_chapter(0u64, 1u64) {
+        .Some(c) => c,
+        .None => ChapterData { abbr: "", book_name: "", book_index: 0u64, chapter_index: 0u64, chapter_number: 0u64, total_chapters: 0u64, verses: [], copyright: "", translation_name: "" },
+    }
+    assert next2.book_name == "Exodus"
+    assert next2.book_index == 1u64
+    assert next2.chapter_index == 0u64
+    assert t.next_chapter(2u64, 0u64) == .None
+    assert t.next_chapter(9u64, 0u64) == .None
+    assert t.next_chapter(0u64, 9u64) == .None
+    assert t.prev_chapter(0u64, 0u64) == .None
+    assert t.prev_chapter(9u64, 0u64) == .None
+    let prev1: ChapterData = match t.prev_chapter(1u64, 0u64) {
+        .Some(c) => c,
+        .None => ChapterData { abbr: "", book_name: "", book_index: 0u64, chapter_index: 0u64, chapter_number: 0u64, total_chapters: 0u64, verses: [], copyright: "", translation_name: "" },
+    }
+    assert prev1.book_name == "Genesis"
+    assert prev1.chapter_index == 1u64
+    let prev2: ChapterData = match t.prev_chapter(2u64, 0u64) {
+        .Some(c) => c,
+        .None => ChapterData { abbr: "", book_name: "", book_index: 0u64, chapter_index: 0u64, chapter_number: 0u64, total_chapters: 0u64, verses: [], copyright: "", translation_name: "" },
+    }
+    assert prev2.book_name == "Exodus"
+}
+
+test "search trims and folds case with exact reference and order" {
+    let t: Translation = sample_full()
+    let hits: Vec<SearchResult> = t.search("  ALPHA  ", 0u64)
+    assert hits.len() == 2u64
+    assert hits[0].book_index == 0u64
+    assert hits[0].chapter_index == 0u64
+    assert hits[0].verse_index == 0u64
+    assert hits[0].reference == "Genesis 1:1"
+    assert hits[0].text == "Alpha beginning [a] word."
+    assert hits[1].book_index == 2u64
+    assert hits[1].chapter_index == 0u64
+    assert hits[1].verse_index == 0u64
+    assert hits[1].reference == "Matthew 1:1"
+    assert hits[1].text == "matthew alpha [aa]text."
+    let one: Vec<SearchResult> = t.search("alpha", 1u64)
+    assert one.len() == 1u64
+    assert one[0].reference == "Genesis 1:1"
+    assert t.search("", 0u64).len() == 0u64
+    assert t.search("   ", 0u64).len() == 0u64
+    assert t.search("zebra", 0u64).len() == 0u64
+    assert reference("Genesis", 0u64, 0u64) == "Genesis 1:1"
+    assert reference("Psalm", 118u64, 0u64) == "Psalm 119:1"
+}
+
+test "search default cap is fifty" {
+    let verses: Vec<str> = []
+    for _i in 0..60u64 {
+        verses.push("needle verse")
+    }
+    let t: Translation = Translation {
+        abbr: "MANY",
+        name: "Many",
+        copyright: "",
+        books: [Book { name: "Genesis", chapters: [verses] }],
+    }
+    let hits: Vec<SearchResult> = t.search("NEEDLE", 0u64)
+    assert hits.len() == 50u64
+    assert hits[49].verse_index == 49u64
+    assert hits[49].reference == "Genesis 1:50"
+    let capped: Vec<SearchResult> = t.search("needle", 3u64)
+    assert capped.len() == 3u64
+    assert capped[2].verse_index == 2u64
+}
+
+test "verse returns original content and clean removes only footnote markers" {
+    let t: Translation = sample_full()
+    assert opt_str(t.verse(2u64, 0u64, 0u64)) == "matthew alpha [aa]text."
+    assert clean_verse_text("matthew alpha [aa]text.") == "matthew alpha text."
+    assert clean_verse_text("Alpha beginning [a] word.") == "Alpha beginning word."
+    assert clean_verse_text("word [b]other [z]end") == "word other end"
+    assert clean_verse_text("kept [abc] and [A] and [a1] and [12]") == "kept [abc] and [A] and [a1] and [12]"
+    assert clean_verse_text("[The earliest witnesses omit these verses.]") == "[The earliest witnesses omit these verses.]"
+    assert clean_verse_text("  spaced   out  ") == "spaced out"
+    assert clean_verse_text("") == ""
+    assert clean_verse_text("   ") == ""
+    assert clean_verse_text("[a]") == ""
+    assert clean_verse_text("no markers") == "no markers"
+}
+
+test "compare entry carries copyright and empty text out of range" {
+    let t: Translation = sample_full()
+    let e: CompareEntry = t.compare_entry(0u64, 0u64, 0u64)
+    assert e.abbr == "FULL"
+    assert e.name == "Full Synthetic"
+    assert e.copyright == "Synthetic license"
+    assert e.text == "Alpha beginning [a] word."
+    let miss: CompareEntry = t.compare_entry(0u64, 0u64, 99u64)
+    assert miss.abbr == "FULL"
+    assert miss.copyright == "Synthetic license"
+    assert miss.text == ""
+    let miss_book: CompareEntry = t.compare_entry(99u64, 0u64, 0u64)
+    assert miss_book.text == ""
+    assert miss_book.name == "Full Synthetic"
+}
+
+test "matches catalog compares counts" {
+    let t: Translation = sample_full()
+    let good: CatalogEntry = CatalogEntry { abbr: "FULL", name: "Full Synthetic", copyright: "Synthetic license", books: 3u64, chapters: 4u64, verses: 6u64 }
+    assert t.matches_catalog(good)
+    let wrong_books: CatalogEntry = CatalogEntry { abbr: "FULL", name: "Full Synthetic", copyright: "Synthetic license", books: 66u64, chapters: 4u64, verses: 6u64 }
+    assert !t.matches_catalog(wrong_books)
+    let wrong_verses: CatalogEntry = CatalogEntry { abbr: "FULL", name: "Full Synthetic", copyright: "Synthetic license", books: 3u64, chapters: 4u64, verses: 7u64 }
+    assert !t.matches_catalog(wrong_verses)
+    let empty: Translation = Translation { abbr: "", name: "", copyright: "", books: [] }
+    let zero: CatalogEntry = CatalogEntry { abbr: "", name: "", copyright: "", books: 0u64, chapters: 0u64, verses: 0u64 }
+    assert empty.matches_catalog(zero)
+}
+
+test "resolve verse ref across versions by book name never positional" {
+    let full: Translation = sample_full()
+    let partial: Translation = sample_partial()
+    let genesis_ref: VerseRef = match full.verse_ref(0u64, 0u64, 0u64) {
+        .Some(r) => r,
+        .None => VerseRef { book_name: "", chapter_index: 0u64, verse_index: 0u64 },
+    }
+    assert genesis_ref.book_name == "Genesis"
+    assert partial.resolve_verse_ref(genesis_ref) == .None
+    assert partial.resolve_chapter_ref(genesis_ref) == .None
+    let matthew_ref: VerseRef = match full.verse_ref(2u64, 0u64, 0u64) {
+        .Some(r) => r,
+        .None => VerseRef { book_name: "", chapter_index: 0u64, verse_index: 0u64 },
+    }
+    assert matthew_ref.book_name == "Matthew"
+    let got: CompareEntry = match partial.resolve_verse_ref(matthew_ref) {
+        .Some(e) => e,
+        .None => CompareEntry { abbr: "", name: "", copyright: "", text: "<none>" },
+    }
+    assert got.abbr == "PART"
+    assert got.copyright == "Partial license"
+    assert got.text == "partial matthew alpha."
+    let got_ch: ChapterData = match partial.resolve_chapter_ref(matthew_ref) {
+        .Some(c) => c,
+        .None => ChapterData { abbr: "", book_name: "", book_index: 0u64, chapter_index: 0u64, chapter_number: 0u64, total_chapters: 0u64, verses: [], copyright: "", translation_name: "" },
+    }
+    assert got_ch.book_name == "Matthew"
+    assert got_ch.book_index == 0u64
+    assert got_ch.verses[1] == "partial second Alpha"
+    assert full.verse_ref(9u64, 0u64, 0u64) == .None
+    assert full.verse_ref(0u64, 9u64, 0u64) == .None
+    assert full.verse_ref(0u64, 0u64, 9u64) == .None
+    let bad_chapter: VerseRef = VerseRef { book_name: "Matthew", chapter_index: 9u64, verse_index: 0u64 }
+    assert partial.resolve_chapter_ref(bad_chapter) == .None
+    assert partial.resolve_verse_ref(bad_chapter) == .None
+    let bad_verse: VerseRef = VerseRef { book_name: "Matthew", chapter_index: 0u64, verse_index: 99u64 }
+    assert partial.resolve_verse_ref(bad_verse) == .None
+    assert t_by_name_compare(partial)
+}
+
+priv fn t_by_name_compare(partial: Translation) -> bool {
+    let e: CompareEntry = match partial.compare_entry_by_name("matthew", 0u64, 1u64) {
+        .Some(v) => v,
+        .None => CompareEntry { abbr: "", name: "", copyright: "", text: "<none>" },
+    }
+    e.text == "partial second Alpha" && e.copyright == "Partial license"
+}
+
+test "compare entry by name missing book is none" {
+    let partial: Translation = sample_partial()
+    assert partial.compare_entry_by_name("Genesis", 0u64, 0u64) == .None
+    assert partial.compare_entry_by_name("", 0u64, 0u64) == .None
+    assert partial.chapter_by_name("Genesis", 0u64) == .None
+    assert partial.verse_by_name("Genesis", 0u64, 0u64) == .None
+    assert opt_str(partial.verse_by_name("Revelation", 0u64, 0u64)) == "revelation alpha end"
+}
+
+test "abbr allowlist blocks path escape" {
+    assert is_allowed_abbr("KJV")
+    assert is_allowed_abbr("kjv")
+    assert is_allowed_abbr("  NIVUK ")
+    assert !is_allowed_abbr("")
+    assert !is_allowed_abbr("../KJV")
+    assert !is_allowed_abbr("KJV.json")
+    assert !is_allowed_abbr("KJ/V")
+    assert !is_allowed_abbr("KJ V")
+    assert !is_allowed_abbr("UNKNOWN1")
+    assert !is_allowed_abbr("..")
+    assert opt_str(normalize_abbr("kjv")) == "KJV"
+    assert normalize_abbr("../etc/passwd") == .None
+    assert normalize_abbr("") == .None
+    assert opt_str(translation_file_name("niv")) == "NIV.json"
+    assert translation_file_name("../../secret") == .None
+    assert opt_str(translation_path("bibles", "KJV")) == "bibles/KJV.json"
+    assert translation_path("bibles", "../KJV") == .None
+    assert translation_path("bibles", "NOPE") == .None
+    assert catalog_path("bibles") == "bibles/index.json"
+    assert allowed_abbrs().len() == 56u64
+    assert allowed_abbrs().contains("KJV")
+    assert allowed_abbrs().contains("YLT")
+}
+
+test "find in catalog by abbr" {
+    let cat: Vec<CatalogEntry> = decode_catalog("[{\"abbr\":\"FULL\",\"name\":\"Full Synthetic\",\"copyright\":\"Synthetic license\",\"books\":3,\"chapters\":4,\"verses\":6},{\"abbr\":\"PART\",\"name\":\"Partial Synthetic\",\"copyright\":\"Partial license\",\"books\":2,\"chapters\":2,\"verses\":3}]")?
+    let hit: CatalogEntry = match find_in_catalog(cat, "part") {
+        .Some(e) => e,
+        .None => CatalogEntry { abbr: "", name: "", copyright: "", books: 0u64, chapters: 0u64, verses: 0u64 },
+    }
+    assert hit.abbr == "PART"
+    assert hit.chapters == 2u64
+    assert find_in_catalog(cat, "MISSING") == .None
+    assert find_in_catalog(cat, "") == .None
+    let empty_cat: Vec<CatalogEntry> = []
+    assert find_in_catalog(empty_cat, "KJV") == .None
+}
+
+test "empty strings everywhere stay safe" {
+    let t: Translation = Translation { abbr: "", name: "", copyright: "", books: [Book { name: "", chapters: [[""]] }] }
+    assert t.book_count() == 1u64
+    assert opt_str(t.verse(0u64, 0u64, 0u64)) == ""
+    assert t.compare_entry(0u64, 0u64, 0u64).text == ""
+    assert clean_verse_text("") == ""
+    assert t.search("", 0u64).len() == 0u64
+    let hits: Vec<SearchResult> = t.search("x", 0u64)
+    assert hits.len() == 0u64
+}
