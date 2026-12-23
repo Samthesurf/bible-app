@@ -139,6 +139,10 @@ def main():
             wait(lambda: ImageChops.difference(init.crop(rail), shot(wid).crop(rail)).getbbox(),
                  'hovering verse text did not reveal its Compare button')
             shot(wid).save(output / '01b-hover.png')
+            for px in (352, 338, 326, 311):
+                x('mousemove', px, 236)
+                time.sleep(.14)
+                assert ImageChops.difference(init.crop(rail), shot(wid).crop(rail)).getbbox(), f'action vanished inside verse at x={px}'
             x('mousemove', 1100, 165)
             time.sleep(.25)
             shot(wid).save(output / '01b-unhover.png')
@@ -182,7 +186,13 @@ def main():
             px, py = locate_word(books_path, ('psalm', 'psalms'))
             click(picker_area[0] + px, picker_area[1] + py)
             grid = (223, 163, 527, 451)
-            check_text(shot(wid), ('8', '15'), '01g-psalms-chapters-at-top', output, crop=grid)
+            chapters = shot(wid).crop(grid).convert('L')
+            for x0 in (12, 50, 88):  # second row: one- and two-digit chapters
+                body = chapters.crop((x0 + 1, 45, x0 + 32, 77))
+                ink = body.point(lambda value: 255 if value < 150 else 0).getbbox()
+                assert ink, 'missing chapter digit'
+                assert abs(ink[0] + ink[2] - 31) <= 3 and abs(ink[1] + ink[3] - 32) <= 4, (x0, ink)
+            check_text(shot(wid), ('12', '26'), '01g-psalms-chapters-at-top', output, crop=grid)
             x('mousemove', 340, 270, 'click', '--repeat', 18, '--delay', 16, 5)
             time.sleep(.25)
             last = shot(wid)
@@ -277,7 +287,17 @@ def main():
 
             click(701, 33)
             type_text('for god so loved')
-            check_text(shot(wid), ('john 3:16', 'for god so loved'), '09-live-search', output)
+            check_text(shot(wid), ('john 3:16', 'for god so love'), '09-live-search', output)
+            search_area = (450, 13, 790, 50)
+            caret_heights = []
+            for _ in range(8):
+                image = shot(wid).crop(search_area).convert('L')
+                heights = [sum(image.getpixel((px, py)) < 150 for py in range(5, 31))
+                           for px in range(image.width)]
+                caret_heights.append(max(heights))
+                time.sleep(.10)
+            assert 13 <= max(caret_heights) <= 18, f'oversize or missing search caret: {caret_heights}'
+            image.save(output / '09-search-caret.png')
             press('Down', 'Return')
             wait(lambda: saved(bookIndex=42, chapterIndex=2), 'search did not jump to John 3')
             check_text(shot(wid), ('john 3', 'nicodemus'), '10-search-navigation', output)

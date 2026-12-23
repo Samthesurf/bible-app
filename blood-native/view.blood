@@ -830,7 +830,7 @@ priv fn draw_search(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
                 border: .Some(pal.border)
                 radius: 999.0
                 corners: ui.CornerShape.Capsule
-                pad: ui.Insets { left: 38.0, top: 9.0, right: 14.0, bottom: 0.0 }
+                pad: ui.Insets { left: 38.0, top: 12.0, right: 14.0, bottom: 12.0 }
                 color: .Some(pal.text)
                 font: ui.Font.sized(14.0, ui.FACE_REGULAR)
             })
@@ -1007,7 +1007,7 @@ priv fn chapter_chips(mut v: ui.View<Msg>, m: Model, pal: Palette, book: u64, cu
                         border_w: 1.0
                         border: .Some(if is_current { pal.accent } else { pal.border })
                         radius: 6.0
-                        pad: ui.Insets.xy(3.0, 2.0)
+                        pad: ui.Insets { left: 3.0, top: 4.0, right: 3.0, bottom: 2.0 }
                         color: .Some(fg)
                         font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
                     })
@@ -1489,6 +1489,9 @@ priv fn draw_verse_row(mut v: ui.View<Msg>, pal: Palette, prefix: str, column: C
             v.on_input { move ev => verse_pointer(move ev, column, i, ctx, layouts) }
         }
     }
+    // Include the number, rail gaps and row padding in the hover surface.
+    // Pass all input through so text selection and child buttons keep priority.
+    v.on_input { move _ev => .Pass }
 }
 
 // Rasterize the original 24-unit SVG path at 2x display density. Measuring
