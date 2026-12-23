@@ -51,11 +51,17 @@ fn run(mut s: State) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.s
     let player: Option<std.sys.IoChild> = .None
     defer close_player(move player)
     let logo_ready = logo.len() != 65_536u64
+    let nav_ready = false
     while r.next(mut s, reader_shell,
         |_id, st, mut v| { bibleapp.view.draw(st.model, mut v) },
         |mut st, move action, mut cmds| { update(mut st, move action, mut cmds) }
     ) {
         if r.open_error_count() > 0u64 && r.open_count() == 0u64 { return 2u8 }
+        if !nav_ready && r.open_count() > 0u64 {
+            let _ = r.with_window(0u64, |mut sh| { s.model.nav_icons = bibleapp.view.upload_nav_icons(mut sh) })
+            nav_ready = true
+            r.invalidate(0u64)
+        }
         if !logo_ready && r.open_count() > 0u64 {
             let image = ui.ImageId.none()
             let _ = r.with_window(0u64, |mut sh| { image = sh.upload_image(logo.view_of(), 128u64, 128u64) })

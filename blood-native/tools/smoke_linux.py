@@ -39,6 +39,21 @@ def check_text(image, words, label, output, crop=None, psm=11):
     return text
 
 
+def check_edge_chevron(image, center_x, center_y, previous):
+    # Sample the interior only. A font baseline shift, invisible icon, or
+    # wrong-facing glyph fails even when the button box is positioned correctly.
+    bg = sum(image.getpixel((center_x - 10, center_y))[:3])
+    ink = {(dx, dy) for dy in range(-9, 10) for dx in range(-8, 9)
+           if abs(sum(image.getpixel((center_x + dx, center_y + dy))[:3]) - bg) >= 24}
+    assert 12 <= len(ink) <= 85, (center_x, center_y, ink)
+    assert abs(min(dy for _, dy in ink) + max(dy for _, dy in ink)) <= 1, ink
+    middle = [dx for dx, dy in ink if abs(dy) <= 1]
+    assert abs(min(dx for dx, _ in ink) + max(dx for dx, _ in ink)) <= 1, ink
+    tips = [dx for dx, dy in ink if abs(dy + 0.5) >= 4.5]
+    assert middle and tips, ink
+    assert (min(middle) < min(tips)) if previous else (max(middle) > max(tips)), ink
+
+
 def x(*args):
     result = xdo(*args)
     if result.returncode:
@@ -117,6 +132,21 @@ def main():
             assert legacy.read_bytes() == sentinel
             assert not own.exists(), 'import must not write on startup'
 
+            check_edge_chevron(init, 40, 430, previous=True)
+            check_edge_chevron(init, 1240, 430, previous=False)
+            click(40, 430)
+            assert not own.exists(), 'disabled Previous chapter reacted'
+            x('mousemove', 1240, 430)
+            time.sleep(.25)
+            hover = shot(wid)
+            check_edge_chevron(hover, 1240, 430, previous=False)
+            assert hover.getpixel((1230, 430)) != init.getpixel((1230, 430)), 'missing active hover state'
+            click(1240, 430)
+            wait(lambda: saved(chapterIndex=1), 'edge Next did not navigate')
+            click(40, 430)
+            wait(lambda: saved(chapterIndex=0), 'edge Previous did not navigate')
+            print('PASS 01c-centered-edge-chevron-hover-and-navigation', flush=True)
+
             press('Right')
             wait(lambda: saved(chapterIndex=1), 'Right did not persist Genesis 2')
             check_text(shot(wid), ('genesis 2', 'thus the heavens'), '02-next-chapter', output)
@@ -175,6 +205,8 @@ def main():
             x('windowsize', wid, 820, 720)
             time.sleep(.8)
             narrow = shot(wid)
+            check_edge_chevron(narrow, 27, 360, previous=True)
+            check_edge_chevron(narrow, 793, 360, previous=False)
             check_text(narrow.crop((0, 0, 820, 720)), ('bible app', 'genesis 1', 'primary'),
                        '08-narrow-stacked', output)
             x('windowsize', wid, 1280, 860)

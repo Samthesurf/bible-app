@@ -151,6 +151,7 @@ pub struct Model {
     pub error: str = ""
     pub status: str = ""
     pub logo_image: Option<ui.ImageId> = Option.None
+    pub nav_icons: Vec<ui.ImageId> = []
 }
 
 /// Every action the view can emit. `apply_ui` handles the
@@ -1430,38 +1431,89 @@ priv fn draw_verse_row(mut v: ui.View<Msg>, pal: Palette, prefix: str, column: C
     }
 }
 
-priv fn nav_arrow(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, pal: Palette, move msg: Msg) {
-    if enabled {
-        let st = v.style(ui.Style {
-            bg: .Some(pal.surface)
-            hover_bg: .Some(pal.accent)
-            pressed_bg: .Some(pal.accent)
-            hover_color: .Some(pal.on_accent)
-            pressed_color: .Some(pal.on_accent)
-            border_w: 1.0
-            border: .Some(pal.border)
-            radius: 999.0
-            corners: ui.CornerShape.Circle
-            color: .Some(pal.muted)
-            font: ui.Font.aligned(20.0, ui.FACE_REGULAR, ui.TextAlign.Center)
-        })
-        v.button_box(key, label, .Fixed { pt: 40.0 }, .Fixed { pt: 40.0 }, st, move msg)
-    } else {
-        let st = v.style(ui.Style {
-            bg: .Some(pal.surface)
-            border_w: 1.0
-            border: .Some(pal.border)
-            radius: 999.0
-            corners: ui.CornerShape.Circle
-            opacity: 0.35
-        })
-        v.stack(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, style: st }) { mut v =>
-            txt_box(mut v, "glyph", label, .Fill, .Fill, ui.Style {
-                color: .Some(pal.muted)
-                font: ui.Font.aligned(20.0, ui.FACE_REGULAR, ui.TextAlign.Center)
-                pad: ui.Insets { left: 0.0, top: 7.0, right: 0.0, bottom: 0.0 }
-            })
+// Rasterize the original 24-unit SVG path at 2x display density. Measuring
+// distance to its two segments preserves the round join and end caps.
+priv fn chevron_rgba(left: bool, ink: ui.Color) -> std.bytes.Bytes {
+    let pixels = std.bytes.Bytes.with_capacity(44u64 * 44u64 * 4u64)
+    let r = ui.linear_to_srgb_u8(ink.r)
+    let g = ui.linear_to_srgb_u8(ink.g)
+    let b = ui.linear_to_srgb_u8(ink.b)
+    let units_per_pixel = 24.0 / 44.0
+    for y in 0u64..44u64 {
+        let py = ((y.to_f32() + 0.5) * units_per_pixel - 12.0).abs()
+        for x in 0u64..44u64 {
+            let px = (if left { x.to_f32() + 0.5 } else { 43.5 - x.to_f32() }) * units_per_pixel - 9.0
+            let t = clamp_f((px + py) * 0.5, 0.0, 6.0)
+            let dx = px - t
+            let dy = py - t
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            let coverage = clamp_f((1.0 - dist) / units_per_pixel + 0.5, 0.0, 1.0)
+            pixels.push_byte(r)
+            pixels.push_byte(g)
+            pixels.push_byte(b)
+            pixels.push_byte((coverage * 255.0 + 0.5).to_u8())
         }
+    }
+    pixels
+}
+
+pub fn upload_nav_icons(mut window: ui.Window) -> Vec<ui.ImageId> needs { ui.WindowHost } {
+    let icons: Vec<ui.ImageId> = []
+    for theme in [Theme.Light, Theme.Sepia, Theme.Dark] {
+        let pal = palette(theme)
+        for ink in [pal.muted, rgb(255u8, 255u8, 255u8)] {
+            for left in [true, false] {
+                let pixels = chevron_rgba(left, ink)
+                icons.push(window.upload_image(pixels.view_of(), 44u64, 44u64))
+            }
+        }
+    }
+    icons
+}
+
+priv fn nav_arrow(mut v: ui.View<Msg>, key: str, left: bool, enabled: bool, pal: Palette, m: Model, size: f32, move msg: Msg) {
+    let size_spec = ui.Sizing.Fixed { pt: size }
+    v.stack(key, ui.Box { w: size_spec, h: size_spec }) { mut v =>
+        let hovered = enabled && v.hover_within(v.scope_id())
+        let opacity = if hovered { 1.0 } else if enabled { 0.55 } else { 0.25 }
+        let st = v.style(ui.Style {
+            bg: .Some(if hovered { pal.accent } else { pal.surface })
+            border_w: 1.0
+            border: .Some(if hovered { pal.accent } else { pal.border })
+            corners: ui.CornerShape.Circle
+            radius: 999.0
+            opacity
+            shadow_alpha: 0.10
+            shadow_blur: 10.0
+            shadow_dy: 2.0
+            color: .Some(ui.Color.clear())
+        })
+        if enabled {
+            v.button_box("button", if left { "Previous chapter" } else { "Next chapter" }, size_spec, size_spec, st, move msg)
+        } else {
+            v.rect("disabled", ui.Box { w: size_spec, h: size_spec, style: st })
+        }
+        let base = match m.theme { .Light => 0u64, .Sepia => 4u64, .Dark => 8u64 }
+        let index = base + (if hovered { 2u64 } else { 0u64 }) + (if left { 0u64 } else { 1u64 })
+        if m.nav_icons.get_cloned(index) is .Some(icon) && !icon.is_none() {
+            let inset = (size - 22.0) * 0.5
+            v.col("ink", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(inset) }) { mut v =>
+                let ink_style = v.style(ui.Style { opacity })
+                v.image_styled("chevron", ui.Size { w: 22.0, h: 22.0 }, icon, ink_style)
+            }
+        }
+    }
+}
+
+priv fn draw_edge_navigation(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
+    let narrow = vw <= 820.0
+    let size = if narrow { 38.0 } else { 40.0 }
+    let inset = if narrow { 8.0 } else { 20.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("edge_nav", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(inset, 0.0), style: layer }) { mut v =>
+        nav_arrow(mut v, "prev_arrow", true, !at_start(m), pal, m, size, Msg.PrevChapter)
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        nav_arrow(mut v, "next_arrow", false, !at_end(m), pal, m, size, Msg.NextChapter)
     }
 }
 
@@ -1629,7 +1681,7 @@ priv fn draw_reading(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
     let stacked = vw < 900.0 && m.mode != ViewMode.Single
     let flow = if m.scroll_generation == 0u64 { "parallel_flow" } else { "parallel_flow${m.scroll_generation}" }
     v.row("reading", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-        nav_arrow(mut v, "prev_arrow", "<", !at_start(m), pal, Msg.PrevChapter)
+        v.spacer("prev_gutter", .Fixed { pt: 40.0 }, .Fixed { pt: 1.0 })
         if m.mode == ViewMode.Single {
             draw_single(mut v, m, pal, vw)
         } else if stacked {
@@ -1663,7 +1715,7 @@ priv fn draw_reading(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
                 }
             }
         }
-        nav_arrow(mut v, "next_arrow", ">", !at_end(m), pal, Msg.NextChapter)
+        v.spacer("next_gutter", .Fixed { pt: 40.0 }, .Fixed { pt: 1.0 })
     }
 }
 
@@ -1894,6 +1946,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             draw_reading(mut v, m, pal, vw)
             draw_footer(mut v, m, pal)
         }
+        draw_edge_navigation(mut v, m, pal, vw)
         if m.search_open {
             draw_search_panel(mut v, m, pal, vw)
         }

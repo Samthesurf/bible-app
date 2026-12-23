@@ -311,7 +311,12 @@ test "view paints chrome and verse rows in a FakeShell scene" {
     assert has_node(w, root.child("toolbar").child("toolbar_r1").child("book_btn"))
     assert has_node(w, root.child("toolbar").child("toolbar_r1").child("version_btn"))
     assert has_node(w, root.child("toolbar").child("toolbar_r1").child("mode_single"))
-    assert has_node(w, root.child("reading").child("next_arrow"))
+    let nav = ui.key("root").child("edge_nav")
+    let .Some(prev) = w.rect_of(nav.child("prev_arrow")) else { assert false; return }
+    let .Some(next) = w.rect_of(nav.child("next_arrow")) else { assert false; return }
+    assert prev.w == 40.0 && prev.h == 40.0 && next.w == prev.w && next.h == prev.h
+    assert (prev.x - 20.0).abs() < 0.5 && (1180.0 - next.right() - 20.0).abs() < 0.5
+    assert (prev.y + prev.h * 0.5 - 380.0).abs() < 0.5 && prev.y == next.y
     assert has_node(w, root.child("reading").child("read_scroll").child("read_center").child("page").child("pv0"))
     assert has_node(w, root.child("reading").child("read_scroll").child("read_center").child("page").child("pv0").child("rail").child("play"))
     assert has_node(w, root.child("reading").child("read_scroll").child("read_center").child("page").child("pv0").child("rail").child("cmp"))
