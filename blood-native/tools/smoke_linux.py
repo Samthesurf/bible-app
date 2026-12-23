@@ -93,12 +93,16 @@ def main():
     ap.add_argument('binary', type=Path)
     ap.add_argument('bibles', type=Path)
     ap.add_argument('output', type=Path)
+    ap.add_argument('--bundled', action='store_true', help='Load the bibles folder next to the launcher')
     args = ap.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True)
     bin_path, data = args.binary.resolve(), args.bibles.resolve()
     profile = output / 'profile'
-    env = clean_env(profile, {'BIBLE_DATA_DIR': str(data)})
+    env = clean_env(profile, {'BIBLE_DATA_DIR': str(data)} if not args.bundled else {})
+    if args.bundled:
+        env.pop('BIBLE_DATA_DIR', None)
+        assert (bin_path.parent / 'bibles').resolve() == data
     for key in list(env):
         if key.startswith('BIBLE_TTS_') or key in ('KOKORO_MODEL', 'BIBLE_BLOOD_ASSETS'):
             del env[key]
@@ -143,6 +147,11 @@ def main():
             print('PASS 01b-hover-only-verse-actions', flush=True)
             assert legacy.read_bytes() == sentinel
             assert not own.exists(), 'import must not write on startup'
+            x('windowunmap', wid)
+            subprocess.run([str(bin_path)], cwd=bin_path.parent, env=env, check=True, timeout=4)
+            wait(lambda: x('getwindowfocus').strip() == str(wid), 'second launch did not focus the first window')
+            assert x('search', '--name', '^Bible App$').split() == [str(wid)], 'second launch opened another window'
+            print('PASS second launch restores and focuses the existing window', flush=True)
 
             check_edge_chevron(init, 40, 430, previous=True)
             check_edge_chevron(init, 1240, 430, previous=False)
@@ -182,6 +191,10 @@ def main():
             click(grid[0] + px, grid[1] + py)
             wait(lambda: saved(bookIndex=18, chapterIndex=149), 'Psalm 150 could not be selected')
             click(80, 94)
+            reopened = shot(wid)
+            check_text(reopened, ('143', '149'), '01i-picker-reopens-at-current-chapter', output, crop=grid)
+            point = (grid[0] + px, grid[1] + py + 8)
+            assert sum(reopened.getpixel(point)[:3]) < sum(last.getpixel(point)[:3]) - 100, 'Psalm 150 was not highlighted'
             x('mousemove', 130, 270, 'click', '--repeat', 30, '--delay', 12, 4)
             time.sleep(.25)
             click(80, 155)

@@ -360,13 +360,18 @@ fn apply_text_hit(mut s: State, hit: bibleapp.view.TextHit, host: u64) needs { u
     field.layout(host, ui.FieldFont { size: bibleapp.view.clamped_font_size(s.model), face: bibleapp.view.SERIF_FACE }, 16384.0)
     let at = lo + field.hit(hit.x)
     if hit.phase == bibleapp.view.TextPhase.Down {
-        s.model.text_selection = .Some(bibleapp.view.TextSelection { column: hit.column, verse: hit.verse, anchor: at, caret_verse: hit.verse, caret: at })
+        s.model.text_selection = .Some(bibleapp.view.TextSelection { column: hit.column, verse: hit.verse, anchor: at, caret_verse: hit.verse, caret: at, popup_x: hit.screen_x, popup_y: hit.line_bottom })
         s.model.sel_start = .None
         s.model.sel_end = .None
     } else if s.model.text_selection is .Some(previous) && previous.column == hit.column && !previous.ready {
         let ready = hit.phase == bibleapp.view.TextPhase.Up
         if ready && previous.verse == hit.verse && previous.anchor == at { s.model.text_selection = .None }
-        else { s.model.text_selection = .Some(bibleapp.view.TextSelection { caret_verse: hit.verse, caret: at, ready, ..previous }) }
+        else if ready {
+            let same_line = previous.verse == hit.verse && (previous.popup_y - hit.line_bottom).abs() < 0.5
+            let x = if same_line { std.num.min(previous.popup_x, hit.screen_x) } else { hit.line_left }
+            s.model.text_selection = .Some(bibleapp.view.TextSelection { caret_verse: hit.verse, caret: at,
+                ready, popup_x: x, popup_y: std.num.max(previous.popup_y, hit.line_bottom), ..previous })
+        } else { s.model.text_selection = .Some(bibleapp.view.TextSelection { caret_verse: hit.verse, caret: at, ..previous }) }
     }
 }
 

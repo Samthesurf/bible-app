@@ -51,6 +51,16 @@ install -m 0644 "$here/../public/logo.png" "$stage/bible-app.png"
 install -m 0644 "$here/licenses/"*.txt "$stage/licenses/"
 "${PYTHON_FOR_ASSETS:-python3}" "$here/tools/make-logo.py" "$stage/bible-app.png" "$stage/logo.rgba"
 install -m 0755 "$here/tools/launch-linux" "$stage/Bible-App"
+# Only bundle a corpus explicitly supplied by the builder. The source checkout
+# and the public default package do not redistribute translation JSONs.
+if [[ -n ${BLOOD_BUNDLE_BIBLES:-} ]]; then
+    if [[ ! -f "$BLOOD_BUNDLE_BIBLES/index.json" ]]; then
+        printf '%s\n' 'BLOOD_BUNDLE_BIBLES must contain index.json.' >&2
+        exit 1
+    fi
+    mkdir "$stage/bibles"
+    install -m 0644 -- "$BLOOD_BUNDLE_BIBLES/"*.json "$stage/bibles/"
+fi
 if [[ -e "$out/dist" ]]; then mv -- "$out/dist" "$work/previous-dist"; fi
 mv -- "$stage" "$out/dist"
 printf 'Built %s\n' "$out/dist/bible-app-blood"

@@ -206,6 +206,7 @@ pub enum Msg {
     WindowChanged
     TextPointer { target: TextHit }
     ClearTextSelection
+    SelectionPopupTick
     CopyTextSelection
     PlayTextSelection
 }
@@ -220,6 +221,9 @@ pub struct TextHit {
     pub phase: TextPhase
     pub line: VerseLine
     pub x: f32
+    pub screen_x: f32
+    pub line_left: f32
+    pub line_bottom: f32
 }
 
 @derive(Copy, Eq)
@@ -230,6 +234,9 @@ pub struct TextSelection {
     pub caret_verse: u64
     pub caret: u64
     pub ready: bool = false
+    pub popup_x: f32 = 0.0
+    pub popup_y: f32 = 0.0
+    pub popup_hidden: bool = false
 }
 
 pub fn TextSelection.first_verse(s: TextSelection) -> u64 { std.num.min(s.verse, s.caret_verse) }
@@ -496,7 +503,7 @@ pub fn apply_ui(move m: Model, msg: Msg) -> Model {
                 if panel == Panel.BookChapter || panel == Panel.SecondaryChapter {
                     let book = if panel == Panel.BookChapter { m.book_index } else { m.secondary_book_index }
                     m.picker_book_scroll = std.num.max(book.to_f32() - 2.0, 0.0) * 36.0
-                    m.picker_chapter_scroll = 0.0
+                    m.picker_chapter_scroll = -1.0
                 }
                 if panel == Panel.BookChapter {
                     if m.picker_book >= m.books.len() { m.picker_book = m.book_index }
@@ -977,7 +984,10 @@ priv fn chapter_chips(mut v: ui.View<Msg>, m: Model, pal: Palette, book: u64, cu
     let row_count = (count + cols - 1u64) / cols
     let extent = row_count.to_f32() * 39.0
     let height = std.num.min(extent, max_h)
-    let offset = clamp_f(m.picker_chapter_scroll, 0.0, std.num.max(0.0, extent - height))
+    let target_offset = if m.picker_chapter_scroll < 0.0 {
+        if book == current_book { ((current_chapter / cols).to_f32() + 0.5) * 39.0 - height * 0.5 } else { 0.0 }
+    } else { m.picker_chapter_scroll }
+    let offset = clamp_f(target_offset, 0.0, std.num.max(0.0, extent - height))
     let at = picker_window(row_count, 39.0, height, offset)
     v.list("chapter_grid", ui.Box { w: .Fill, h: .Fixed { pt: height } }, at) { mut v =>
         for row in at.first..at.end {
@@ -1400,7 +1410,11 @@ priv fn verse_pointer(move e: ui.InputEvent, column: Column, i: u64, ctx: VerseC
     let lines = layouts[verse]
     let idx = if y <= 0.0 { 0u64 } else { std.num.min((y / ctx.line_pitch).to_u64(), lines.len() - 1u64) }
     let x = if y < 0.0 { 0.0 } else if y >= ctx.line_pitch * lines.len().to_f32() { ctx.text_w * 2.0 } else { e.x }
-    .Send(Msg.TextPointer { target: TextHit { phase, column, verse, line: lines[idx], x } })
+    let line_bottom = e.rect.y + e.y - y + (idx + 1u64).to_f32() * ctx.line_pitch
+    .Send(Msg.TextPointer { target: TextHit {
+        phase, column, verse, line: lines[idx], x,
+        screen_x: e.rect.x + clamp_f(x, 0.0, ctx.text_w), line_left: e.rect.x, line_bottom
+    } })
 }
 
 priv fn paint_selection(mut v: ui.View<Msg>, text: str, lines: [VerseLine], lo: u64, hi: u64, ctx: VerseCtx, font: ui.Font, pal: Palette) {
@@ -1460,7 +1474,6 @@ priv fn draw_verse_row(mut v: ui.View<Msg>, pal: Palette, prefix: str, column: C
             let selection: Option<TextSelection> = if ctx.text_selection is .Some(sel) && sel.column == column && i >= sel.first_verse() && i <= sel.last_verse() {
                 .Some(sel)
             } else { .None }
-            let ready = if selection is .Some(sel) { sel.ready && sel.nonempty() && i == sel.last_verse() } else { false }
             v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 if selection is .Some(sel) {
                     let lo = if i == sel.first_verse() { sel.start() } else { 0u64 }
@@ -1474,10 +1487,6 @@ priv fn draw_verse_row(mut v: ui.View<Msg>, pal: Palette, prefix: str, column: C
                 }
             }
             v.on_input { move ev => verse_pointer(move ev, column, i, ctx, layouts) }
-            if ready && ctx.tts {
-                if ctx.speaking { small_chip(mut v, "play_sel", "Stop", true, pal, Msg.StopPlayback) }
-                else { small_chip(mut v, "play_sel", "Play text", false, pal, Msg.PlayTextSelection) }
-            }
         }
     }
 }
@@ -1571,7 +1580,7 @@ priv fn draw_edge_navigation(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f3
 priv fn draw_single(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
     let pad_x = if vw < 640.0 { 18.0 } else { 40.0 }
     let pad_y = if vw < 640.0 { 24.0 } else { 36.0 }
-    let scroll_key = if m.scroll_generation == 0u64 { "read_scroll" } else { "read_scroll${m.scroll_generation}" }
+    let scroll_key = reader_scroll_key(m)
     v.scroll(scroll_key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("read_center", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
             v.col("page", ui.Box { w: .Fill, max_w: 780.0, h: .Hug, pad: ui.Insets.xy(pad_x, pad_y) }) { mut v =>
@@ -1728,10 +1737,21 @@ priv fn nav_arrow_small(mut v: ui.View<Msg>, key: str, label: str, enabled: bool
     }
 }
 
+priv fn reader_scroll_key(m: Model) -> str {
+    let base = if m.mode == .Single { "read_scroll" } else { "parallel_flow" }
+    if m.scroll_generation == 0u64 { base } else { "$base${m.scroll_generation}" }
+}
+
+pub fn reader_scroll_offset(scene: ui.Scene<Msg>, m: Model, width: f32) -> f32 {
+    let reading = ui.key("root").child("main").child("reading")
+    let parent = if m.mode != .Single && width >= 900.0 { reading.child("wide_parallel") } else { reading }
+    scene.scroll_of(parent.child(reader_scroll_key(m)))
+}
+
 priv fn draw_reading(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32) {
     let stacked = vw < 900.0 && m.mode != ViewMode.Single
     let parallel_w = if stacked { vw - 100.0 } else { (vw - 101.0) * 0.5 }
-    let flow = if m.scroll_generation == 0u64 { "parallel_flow" } else { "parallel_flow${m.scroll_generation}" }
+    let flow = reader_scroll_key(m)
     v.row("reading", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         v.spacer("prev_gutter", .Fixed { pt: 40.0 }, .Fixed { pt: 1.0 })
         if m.mode == ViewMode.Single {
@@ -1999,6 +2019,18 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             draw_footer(mut v, m, pal)
         }
         draw_edge_navigation(mut v, m, pal, vw)
+        if m.tts_available && !m.search_open && m.open_panel == .None && !m.compare_open {
+            if m.text_selection is .Some(sel) && sel.ready && sel.nonempty() && !sel.popup_hidden {
+                let top = if sel.popup_y + 32.0 > vh - 10.0 { sel.popup_y - 56.0 } else { sel.popup_y + 8.0 }
+                let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+                v.col("selection_popup", ui.Box { w: .Fill, h: .Fill, style: layer, pad: ui.Insets {
+                    left: clamp_f(sel.popup_x, 8.0, vw - 92.0), top: clamp_f(top, 122.0, vh - 32.0)
+                } }) { mut v =>
+                    if m.speaking { small_chip(mut v, "play_sel", "Stop", true, pal, Msg.StopPlayback) }
+                    else { small_chip(mut v, "play_sel", "Play text", false, pal, Msg.PlayTextSelection) }
+                }
+            }
+        }
         if m.search_open {
             draw_search_panel(mut v, m, pal, vw)
         }

@@ -5,4 +5,42 @@ export BIBLE_BLOOD_ASSETS="${BIBLE_BLOOD_ASSETS:-$here}"
 if [ -f "$here/lib/libwgpu_native.so" ]; then
     export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-exec "$here/bible-app-blood" "$@"
+app="$here/bible-app-blood"
+if ! command -v flock >/dev/null 2>&1; then
+    exec "$app" "$@"
+fi
+
+# Isolate the lock by profile and graphical session. Keep the lock in flock,
+# not in the reader or audio workers, so it is released when the window closes.
+config=${BIBLE_BLOOD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/bible-app-blood/settings.json}
+state=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/bible-app-blood
+umask 077
+mkdir -p -- "$state"
+key=$(printf '%s\n' "$config" "${DISPLAY:-}" "${WAYLAND_DISPLAY:-}" | sha256sum)
+lock="$state/${key%% *}"
+if flock -n -E 75 -o "$lock.lock" sh -c '
+    printf "%s\n" "$$" > "$1"
+    shift
+    exec "$@"
+' bible-app-launcher "$lock.pid" "$app" "$@"; then
+    exit 0
+else
+    status=$?
+    [ "$status" -eq 75 ] || exit "$status"
+fi
+
+# EWMH-aware X11 managers can restore a minimized window. Bare X11 also
+# supports mapping, raising and focusing without an EWMH window manager.
+if [ -n "${DISPLAY:-}" ] && command -v xdotool >/dev/null 2>&1; then
+    for delay in 0 0.1 0.2 0.4 0.8; do
+        sleep "$delay"
+        pid=$(cat -- "$lock.pid" 2>/dev/null) || continue
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        window=$(xdotool search --limit 1 --all --pid "$pid" --name '^Bible App$' 2>/dev/null) || continue
+        xdotool windowactivate "$window" 2>/dev/null ||
+            xdotool windowmap "$window" windowraise "$window" windowfocus "$window" 2>/dev/null
+        exit 0
+    done
+fi
+printf '%s\n' 'Bible App is already running.' >&2
+exit 0

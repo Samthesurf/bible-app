@@ -13,6 +13,9 @@ fn reader_shell(s: State, mut sh: ui.app.Shell<u64, bibleapp.view.Msg>) {
         sh.every("compare", std.time.Duration { ns: 8_000_000 }, .CompareStep)
     }
     if s.model.speaking { sh.every("audio", std.time.Duration { ns: 65_000_000 }, .AudioTick) }
+    if s.model.text_selection is .Some(sel) && sel.ready && !sel.popup_hidden && s.model.tts_available {
+        sh.every("selection-popup", std.time.Duration { ns: 32_000_000 }, .SelectionPopupTick)
+    }
     if !s.audio_probed { sh.every("audio-probe", std.time.Duration { ns: 125_000_000 }, .AudioProbe) }
 }
 
@@ -52,6 +55,7 @@ fn run(mut s: State) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.s
     defer close_player(move player)
     let logo_ready = logo.len() != 65_536u64
     let nav_ready = false
+    let selection_scroll: Option<f32> = .None
     while r.next(mut s, reader_shell,
         |_id, st, mut v| { bibleapp.view.draw(st.model, mut v) },
         |mut st, move action, mut cmds| { update(mut st, move action, mut cmds) }
@@ -75,6 +79,17 @@ fn run(mut s: State) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.s
             s.model.tts_cache_count = info.cached
             r.invalidate(0u64)
         }
+        if s.model.text_selection is .Some(sel) && sel.ready && !sel.popup_hidden && s.model.tts_available {
+            if r.find_slot(0u64) is .Some(ix) && move r.take_slot(ix) is .Some(live) {
+                let offset = bibleapp.view.reader_scroll_offset(live.session.scene, s.model, live.session.scene.vp().w)
+                r.restore_slot(ix, move live)
+                if selection_scroll is .Some(old) && old != offset {
+                    s.model.text_selection = .Some(bibleapp.view.TextSelection { popup_hidden: true, ..sel })
+                    r.invalidate(0u64)
+                }
+                selection_scroll = .Some(offset)
+            }
+        } else { selection_scroll = .None }
         if s.pending_text_hit.take() is .Some(hit) {
             apply_text_hit(mut s, hit, r.window_handle(0u64))
             r.invalidate(0u64)

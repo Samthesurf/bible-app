@@ -4,18 +4,19 @@ The Linux reader uses Blood v0.0.20 and its native `ui` and `ui.app` packages. I
 
 ## Run
 
-Use `out/dist/Bible-App`, or extract the Linux archive and run `Bible-App` as described in [START-HERE.txt](START-HERE.txt). Point `BIBLE_DATA_DIR` at the existing folder containing `index.json` and the translation JSON files. The archive does not include Bible data or audio models.
+Use `out/dist/Bible-App`, or extract the Linux archive and run `Bible-App` as described in [START-HERE.txt](START-HERE.txt). Point `BIBLE_DATA_DIR` at the existing folder containing `index.json` and the translation JSON files. The default archive does not include Bible data or audio models. For a local build that already includes your translations, set `BLOOD_BUNDLE_BIBLES=/path/to/bibles` when running the build script. Only distribute translations you have permission to redistribute.
 
 ## Verified scope
 
 - All 56 translations load with their original names, chapter counts, verse counts, and notices. Navigation, filtering, literal search, clipboard copy, and settings restore were exercised on X11 with the full corpus.
 - Verse comparison streams in catalog order. Parallel translation and chapter reading use a shared scroll viewport and stack at narrow widths. Partial editions match by book name; a missing book is not replaced with an unrelated verse.
 - Light, sepia and dark themes, font sizing and wrapped line spacing. The X11 check measured Genesis 1:2 at 26 px and 40 px of line pitch for settings 1.40 and 2.20 at 18 pt, respectively.
-- Exact drag selection within one verse, native clipboard copy and read-aloud of that selection. Select the first and last verse to play a whole-verse range. One drag cannot yet span portions of multiple verses.
+- One drag can select parts of multiple verses in the same column. Copy with Ctrl+C or use the floating read-aloud control. Scrolling dismisses the control without swallowing the wheel event.
 - Existing Wails or Electron settings can be imported. The Blood profile is separate; old settings files are left unchanged.
-- The packaged audio worker plays chapter, verse, whole-verse range, and exact within-verse selection. Tested with real Kokoro ONNX and mpv's null output on the Linux host. OpenRouter, hybrid warming and cache behavior have synthetic contract tests; no live OpenRouter request was made for this port.
+- On X11, a second launch restores the existing window for the same profile and display when `flock` and `xdotool` are installed.
+- The packaged audio worker plays chapters, individual verses, and exact selections across verses. Tested with real Kokoro ONNX and mpv's null output on the Linux host. OpenRouter, hybrid warming and cache behavior have synthetic contract tests; no live OpenRouter request was made for this port.
 
-This is not a parity-complete replacement. Linux x86-64 X11 is the only exercised platform. Single-instance focus/restore is not implemented. Native popovers, controls, and focus behavior are not pixel-identical to the web versions. Windows, macOS, Wayland, assistive technology, system audio hardware, and exact multi-verse drag selection are not release-verified.
+This is not a parity-complete replacement. Linux x86-64 X11 is the only exercised platform. Native popovers, controls, and focus behavior are not pixel-identical to the web versions. Windows, macOS, Wayland, assistive technology, and physical audio output are not release-verified.
 
 ## Build on Linux x86-64
 

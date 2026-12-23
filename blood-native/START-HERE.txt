@@ -9,7 +9,12 @@ native graphics library can be found. Example:
 
 Use the existing bibles folder containing index.json and the translation JSON
 files. The app also looks for bibles next to the launcher or in the working
-directory. Scripture files, credentials and speech models are not included.
+directory. The default archive does not include scripture files, credentials
+or speech models. If this package already has a bibles folder beside the
+launcher, run ./Bible-App without setting BIBLE_DATA_DIR.
+
+On X11, install flock (util-linux) and xdotool to have a second launch restore
+and focus the existing window instead of opening a duplicate.
 
 Tested on Ubuntu 26.04 x86-64 using X11. The binary requires glibc 2.38 or later
 and Linux graphics libraries from your distribution (a working Vulkan driver,

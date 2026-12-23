@@ -31,9 +31,10 @@ def play_selection(wid, output, label):
     from csv import DictReader
     from io import StringIO
 
-    crop = (365, 249, 475, 420)
+    crop = (365, 248, 535, 420)
     path = output / f'{label}.png'
-    shot(wid).crop(crop).resize((440, 684)).save(path)
+    image = shot(wid).crop(crop)
+    image.resize((image.width * 4, image.height * 4)).save(path)
     tsv = subprocess.run(['tesseract', str(path), 'stdout', '--psm', '11', 'tsv'],
                          capture_output=True, text=True, check=True, timeout=8).stdout
     words = list(DictReader(StringIO(tsv), delimiter='\t'))
@@ -118,7 +119,8 @@ def main():
             click(1147, 92)
             wait(lambda: with_text(verses), 'Play chapter did not queue every verse')
             wait(lambda: progress().get('status') == 'playing', 'Chapter never began', timeout=35)
-            worker_children = psutil.Process(proc.pid).children(recursive=True)
+            reader_pid = int(x("getwindowpid", wid))
+            worker_children = psutil.Process(reader_pid).children(recursive=True)
             assert worker_children, 'No worker/player child found'
             shot(wid).crop((0, 0, 1280, 860)).save(output / 'audio-playing.png')
             click(1170, 92)
@@ -140,6 +142,20 @@ def main():
                  'Multi-verse TTS job differs from dragged text')
             wait(lambda: progress().get('status') == 'done', 'Multi-verse selection audio did not finish', timeout=35)
             print('PASS exact multi-verse speech', flush=True)
+            press('Escape')
+            drag((422, 236), (652, 236))
+            before = shot(wid)
+            check_text(before, ('play text',), 'popup-before-scroll', output, crop=(416, 250, 520, 284), psm=6)
+            x('mousemove', 700, 310, 'click', 5)
+            time.sleep(.35)
+            after = shot(wid)
+            path = output / 'popup-after-scroll.png'
+            after.crop((365, 220, 535, 315)).save(path)
+            text = subprocess.run(['tesseract', str(path), 'stdout', '--psm', '11'], capture_output=True,
+                                  check=True, text=True, timeout=8).stdout.lower()
+            assert 'play text' not in text, text
+            assert before.crop((550, 220, 820, 430)).tobytes() != after.crop((550, 220, 820, 430)).tobytes(), 'wheel was swallowed'
+            print('PASS selection popup dismisses without intercepting scrolling', flush=True)
         finally:
             children = psutil.Process(proc.pid).children(recursive=True) if proc.poll() is None else []
             stop_group(proc)
