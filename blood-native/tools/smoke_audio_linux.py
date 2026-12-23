@@ -102,6 +102,29 @@ def main():
             verses = [s.strip() for s in json.loads((bibles / 'KJV.json').read_text())['books'][0]['chapters'][0]]
             x('mousemove', 610, 236)
             time.sleep(.25)
+            hover = shot(wid)
+            hover.save(output / 'audio-verse-hover.png')
+            # Play must be a filled, roughly equilateral triangle centered in
+            # its circle; compare must be centered and large in its circle.
+            for label, box, threshold in (('play', (294, 218, 330, 248), 560),
+                                          ('compare', (294, 248, 330, 278), 720)):
+                button = hover.crop(box)
+                border = [(x, y) for y in range(button.height) for x in range(button.width)
+                          if 560 <= sum(button.getpixel((x, y))) < 740]
+                bx0, bx1 = min(x for x, _ in border), max(x for x, _ in border)
+                by0, by1 = min(y for _, y in border), max(y for _, y in border)
+                ink = [(x, y) for y in range(by0 + 2, by1 - 1) for x in range(bx0 + 2, bx1 - 1)
+                       if sum(button.getpixel((x, y))) < threshold]
+                assert ink, f'{label} icon is not rendered'
+                x0, x1 = min(x for x, _ in ink), max(x for x, _ in ink)
+                y0, y1 = min(y for _, y in ink), max(y for _, y in ink)
+                assert abs((x0 + x1) - (bx0 + bx1)) <= 3, (label, ink)
+                assert abs((y0 + y1) - (by0 + by1)) <= 3, (label, ink)
+                assert x1 - x0 >= 10 and y1 - y0 >= 10, (label, ink)
+                if label == 'play':
+                    ratio = (y1 - y0 + 1) / (x1 - x0 + 1)
+                    assert 1.0 <= ratio <= 1.35, f'play triangle is not equilateral-like: {ratio}'
+            print('PASS verse play and compare icons centered and sized', flush=True)
             click(310, 231)
             wait(lambda: with_text(verses[:1]), 'Verse play did not create the expected job')
             wait(lambda: progress().get('status') == 'done', 'Local verse synthesis / mpv did not finish', timeout=35)
