@@ -24,6 +24,9 @@ namespace bibleapp.view
 /// Face slot the controller registers a serif family on (see file doc).
 pub const SERIF_FACE: u8 = ui.FACE_USER
 
+/// Bold serif slot for headings such as the chapter title.
+pub const SERIF_BOLD_FACE: u8 = ui.FACE_USER + 1u8
+
 /// Reading themes. Palette values mirror the React `App.css` tokens, with
 /// the accent moved to the brown and gold brand family used by the logo
 /// (deep brown `#502C13`, gold `#FBC745`) instead of the web indigo.
@@ -137,6 +140,10 @@ pub struct Model {
     pub search_active: Option<u64> = Option.None
     pub version_filter: str = ""
     pub compare_filter: str = ""
+    pub secondary_version_filter: str = ""
+    pub ver_scroll_gen: u64 = 0u64
+    pub cmp_scroll_gen: u64 = 0u64
+    pub sec_ver_scroll_gen: u64 = 0u64
     pub compare_selected: Option<Vec<str>> = Option.None
     pub compare_open: bool = false
     pub compare_reference: str = ""
@@ -177,6 +184,7 @@ pub enum Msg {
     SearchSubmit
     SearchHitPressed { index: u64 }
     VersionFilterChanged { filter: str }
+    SecondaryVersionFilterChanged { filter: str }
     CompareFilterChanged { filter: str }
     OpenCompare { column: Column, verse: u64 }
     CloseCompare
@@ -529,6 +537,10 @@ pub fn apply_ui(move m: Model, msg: Msg) -> Model {
                     if m.secondary_picker_book >= m.books.len() { m.secondary_picker_book = m.secondary_book_index }
                     if m.books.is_empty() { m.secondary_picker_book = 0u64 }
                 }
+                if panel == Panel.SecondaryVersions {
+                    m.secondary_version_filter = ""
+                    m.sec_ver_scroll_gen += 1u64
+                }
             }
         }
         Msg.ClosePanels => { m.open_panel = Panel.None }
@@ -571,8 +583,18 @@ pub fn apply_ui(move m: Model, msg: Msg) -> Model {
             if chapters { m.picker_chapter_scroll = offset }
             else { m.picker_book_scroll = offset }
         }
-        Msg.VersionFilterChanged { filter } => { m.version_filter = filter.clone() }
-        Msg.CompareFilterChanged { filter } => { m.compare_filter = filter.clone() }
+        Msg.VersionFilterChanged { filter } => {
+            m.version_filter = filter.clone()
+            m.ver_scroll_gen += 1u64
+        }
+        Msg.SecondaryVersionFilterChanged { filter } => {
+            m.secondary_version_filter = filter.clone()
+            m.sec_ver_scroll_gen += 1u64
+        }
+        Msg.CompareFilterChanged { filter } => {
+            m.compare_filter = filter.clone()
+            m.cmp_scroll_gen += 1u64
+        }
         Msg.SearchChanged { query } => {
             m.search_query = query.clone()
             m.search_active = Option.None
@@ -1159,7 +1181,7 @@ priv fn draw_version_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, vw: f32,
         v.field("ver_filter", "Search translations", m.version_filter, spec, |move f| Msg.VersionFilterChanged { filter: move f })
         v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.VersionFilterChanged { filter: m.version_filter.clone() })
         v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.VersionFilterChanged { filter: m.version_filter.clone() })
-        v.scroll("ver_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 300.0 } }) { mut v =>
+        v.scroll(if m.ver_scroll_gen == 0u64 { "ver_scroll" } else { "ver_scroll${m.ver_scroll_gen}" }, ui.Box { w: .Fill, h: .Fixed { pt: 300.0 } }) { mut v =>
             v.col("ver_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 let shown: u64 = 0u64
                 for i in 0..m.catalog.len() {
@@ -1398,7 +1420,7 @@ priv fn draw_chapter_body(mut v: ui.View<Msg>, m: Model, pal: Palette, prefix: s
     }
     txt_box(mut v, "title", "${book_name} ${chapter_number}", .Fill, .Hug, ui.Style {
         color: .Some(pal.text)
-        font: ui.Font.aligned(title_pt, SERIF_FACE, ui.TextAlign.Center)
+        font: ui.Font.aligned(title_pt, SERIF_BOLD_FACE, ui.TextAlign.Center)
         pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 30.0 }
     })
     let layouts: Vec<Vec<VerseLine>> = []
@@ -1761,11 +1783,25 @@ priv fn draw_secondary_panel(mut v: ui.View<Msg>, m: Model, pal: Palette, column
     })
     v.col("sec_panel", ui.Box { w: .Fill, h: .Hug, style: st, gap: 8.0 }) { mut v =>
         if m.open_panel == Panel.SecondaryVersions {
-            v.scroll("sec_ver_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 } }) { mut v =>
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: field_style(mut v, pal, 999.0) }
+            v.field("sec_ver_filter", "Search translations", m.secondary_version_filter, spec, |move f| Msg.SecondaryVersionFilterChanged { filter: move f })
+            v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.SecondaryVersionFilterChanged { filter: m.secondary_version_filter.clone() })
+            v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.SecondaryVersionFilterChanged { filter: m.secondary_version_filter.clone() })
+            v.scroll(if m.sec_ver_scroll_gen == 0u64 { "sec_ver_scroll" } else { "sec_ver_scroll${m.sec_ver_scroll_gen}" }, ui.Box { w: .Fill, h: .Fixed { pt: 184.0 } }) { mut v =>
                 v.col("sec_ver_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    let shown: u64 = 0u64
                     for i in 0..m.catalog.len() {
                         let .Some(t) = m.catalog.get_view(i) else { continue }
+                        if !contains_ci(t.abbr, m.secondary_version_filter) && !contains_ci(t.name, m.secondary_version_filter) { continue }
+                        shown += 1u64
                         list_row_btn(mut v, "secver$i", "${t.abbr}  ${t.name}", t.abbr == m.secondary_abbr, pal, Msg.SelectSecondaryTranslation { abbr: t.abbr.clone() })
+                    }
+                    if shown == 0u64 {
+                        txt(mut v, "sec_ver_empty", "No translations found.", ui.Style {
+                            color: .Some(pal.muted)
+                            font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                            pad: ui.Insets.all(10.0)
+                        })
                     }
                 }
             }
@@ -2120,7 +2156,7 @@ priv fn draw_compare_picker(mut v: ui.View<Msg>, m: Model, pal: Palette) {
         v.field("cmp_filter", "Search translations", m.compare_filter, spec, |move f| Msg.CompareFilterChanged { filter: move f })
         v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.CompareFilterChanged { filter: m.compare_filter.clone() })
         v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.CompareFilterChanged { filter: m.compare_filter.clone() })
-        v.scroll("cmp_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 220.0 } }) { mut v =>
+        v.scroll(if m.cmp_scroll_gen == 0u64 { "cmp_scroll" } else { "cmp_scroll${m.cmp_scroll_gen}" }, ui.Box { w: .Fill, h: .Fixed { pt: 220.0 } }) { mut v =>
             v.col("cmp_items", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 let shown: u64 = 0u64
                 for i in 0..m.catalog.len() {

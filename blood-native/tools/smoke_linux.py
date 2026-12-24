@@ -134,6 +134,9 @@ def main():
             idle_text = check_text(init, ('bible app', 'genesis 1', 'in the beginning god created'),
                                    '01-default-reader', output)
             assert not {'copy', 'select'} & set(idle_text.lower().split()), 'idle verses show Copy or Select chips'
+            title_ink = sum(1 for px in init.crop((540, 140, 740, 190)).convert('L').getdata() if px < 150)
+            assert title_ink >= 800, f'chapter title is not bold ({title_ink} ink px)'
+            print('PASS chapter title is bold', flush=True)
             rail = (295, 221, 327, 252)
             x('mousemove', 610, 236)
             wait(lambda: ImageChops.difference(init.crop(rail), shot(wid).crop(rail)).getbbox(),
@@ -258,6 +261,29 @@ def main():
             time.sleep(.9)
             x('mousemove', 1320, 920)
             check_text(shot(wid), ('genesis 1:1', 'akjv', 'asv'), '04-catalog-order-compare', output)
+            click(905, 52)
+            time.sleep(.3)
+            click(640, 103)
+            type_text('web')
+            picker = shot(wid).crop((260, 80, 1020, 220)).resize((1520, 280))
+            picker.save(output / '04b-compare-translation-search.png')
+            picker_text = subprocess.run(['tesseract', str(output / '04b-compare-translation-search.png'), 'stdout', '--psm', '11'],
+                                         capture_output=True, text=True, check=True, timeout=8).stdout.lower()
+            assert 'web' in picker_text, picker_text
+            # The selected row is brown-on-beige, which OCR misses; count text
+            # rows instead. Filtered to "web" there must be exactly one.
+            listing = shot(wid).crop((280, 125, 1000, 290)).convert('L')
+            ink_rows = [y for y in range(listing.height)
+                        if sum(1 for x in range(listing.width) if listing.getpixel((x, y)) < 170) > 20]
+            clusters = 0
+            prev = -10
+            for y in ink_rows:
+                if y - prev > 3:
+                    clusters += 1
+                prev = y
+            assert clusters == 1, f'expected one filtered row, saw {clusters}'
+            print('PASS compare translation search filters the list', flush=True)
+            press('Escape')
             press('Escape')
 
             click(365, 93)
@@ -271,6 +297,19 @@ def main():
                 assert ImageChops.difference(before.crop(area), after.crop(area)).getbbox(), 'column did not scroll'
             after.crop((0, 0, 1280, 860)).save(output / '06-synced-scroll.png')
             print('PASS 06-synced-scroll', flush=True)
+
+            click(1180, 140)
+            time.sleep(.35)
+            shot(wid).crop((600, 160, 1280, 520)).save(output / '06b-secondary-panel.png')
+            fx, fy = locate_word(output / '06b-secondary-panel.png', ('search',))
+            click(600 + fx, 160 + fy)
+            type_text('web')
+            check_text(shot(wid), ('world english bible',), '06c-secondary-translation-search', output)
+            shot(wid).save(output / '06c-secondary-search.png')
+            wx, wy = locate_word(output / '06c-secondary-search.png', ('world',))
+            click(wx, wy)
+            wait(lambda: saved(secondaryAbbr='WEB'), 'secondary WEB switch did not persist')
+            print('PASS secondary translation search filters and selects', flush=True)
 
             click(264, 93)
             click(475, 93)
@@ -313,6 +352,8 @@ def main():
             check_text(shot(wid), ('john 3', 'nicodemus'), '10-search-navigation', output)
 
             click(186, 94)
+            x('mousemove', 260, 300, 'click', '--repeat', 8, '--delay', 16, 5)
+            time.sleep(.25)
             click(260, 139)
             type_text('web')
             check_text(shot(wid), ('world english bible',), '11-version-filter', output)

@@ -45,8 +45,10 @@ fn run(mut s: State) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.s
     let r = ui.app.Runner.open<u64, bibleapp.view.Msg>()
     defer r.close()
     let serif = std.path.join(s.assets_dir, "fonts/merriweather-v33-latin-regular.woff2")
+    let serif_bold = std.path.join(s.assets_dir, "fonts/merriweather-v33-latin-700.woff2")
     let sans = std.path.join(s.assets_dir, "fonts/inter-v20-latin-regular.woff2")
     r.font(bibleapp.view.SERIF_FACE, if std.sys.Fs.exists(serif) ?? false { serif } else { "DejaVu Serif" })
+    r.font(bibleapp.view.SERIF_BOLD_FACE, if std.sys.Fs.exists(serif_bold) ?? false { serif_bold } else { "DejaVu Serif" })
     if std.sys.Fs.exists(sans) ?? false { r.font(ui.FACE_REGULAR, sans) }
     let logo = std.sys.Fs.read(std.path.join(s.assets_dir, "logo.rgba")) catch { std.sys.IoError { .. } => [] }
     let temp_dir = ""
